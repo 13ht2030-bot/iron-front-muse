@@ -323,7 +323,16 @@ el.mapPills.querySelectorAll('.sel-pill').forEach((btn) => {
   btn.addEventListener('click', () => {
     meta.selectedMap = btn.dataset.map;
     saveMeta(meta);
-    prepareBriefing();
+    prepareBriefing(undefined, true);
+  });
+});
+
+let selectedMode = 'CONQUEST';
+document.getElementById('modePills')?.querySelectorAll('.sel-pill').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    selectedMode = btn.dataset.mode;
+    document.querySelectorAll('#modePills .sel-pill').forEach((b) => b.classList.toggle('active', b === btn));
+    prepareBriefing(undefined, true);
   });
 });
 
@@ -400,9 +409,9 @@ document.getElementById('resultGarageBtn').addEventListener('click', () => {
 });
 
 function prepareBriefing(seed, forceClear = false) {
-  op = generateOperation(seed, meta.selectedMap, forceClear);
+  op = generateOperation(seed, meta.selectedMap, forceClear, selectedMode);
   const ch = getSelectedChassis(meta);
-  el.briefSeed.textContent = `#${op.seed} (${op.mapType === 'DESERT' ? '砂漠戦' : '市街戦'})`;
+  el.briefSeed.textContent = `#${op.seed} (${op.mapType === 'DESERT' ? '砂漠戦' : '市街戦'} / ${op.gameMode === 'CTF' ? '🚩CTF' : '⚔制圧戦'})`;
   el.briefChassisDesc.textContent = `車体: ${ch.name} | THREAT ${meta.selectedThreat}`;
   el.briefWeather.textContent = op.weather.name;
   el.briefWeatherDesc.textContent = op.weather.desc;
@@ -816,6 +825,16 @@ function render() {
     drawList.push({ kind: 'bldg', obj: b, p, depth: p.forward });
   }
 
+  if (op.obstacles) {
+    for (let i = 0; i < op.obstacles.length; i++) {
+      const o = op.obstacles[i];
+      if (o.destroyed) continue;
+      const p = project3D(o.x, o.y, 0, tp);
+      if (!p || p.sx < -margin || p.sx > W + margin) continue;
+      drawList.push({ kind: 'obs', obj: o, p, depth: p.forward });
+    }
+  }
+
   for (const hq of [op.allyHQ, op.enemyHQ]) {
     if (hq.hp <= 0) continue;
     const p = project3D(hq.x, hq.y, 0, tp);
@@ -862,6 +881,10 @@ function render() {
       } else {
         stackEngine.drawStackCached(ctx, b.key, sx, sy, turn, sc, hpRatio);
       }
+    } else if (item.kind === 'obs') {
+      const o = item.obj;
+      const sc = Math.max(0.24, o.scale * p.persp * spriteFactor * 1.1);
+      stackEngine.drawStackCached(ctx, o.key, sx, sy, o.angle + rot - Math.PI / 2, sc);
     } else if (item.kind === 'hq') {
       const hq = item.obj;
       const sc = Math.max(0.3, 2.7 * p.persp * spriteFactor);
@@ -972,6 +995,37 @@ function render() {
     const sz = Math.max(2, b.size * p.persp * 0.72);
     ctx.fillStyle = b.color;
     ctx.fillRect(p.sx + shakeX - sz * 0.5, p.sy + shakeY - sz * 0.5, sz, sz);
+  }
+
+  // 6b. 3D Waving CTF Flag Poles (visible across the entire battlefield!)
+  if (op.gameMode === 'CTF') {
+    for (const side of ['ally', 'enemy']) {
+      const f = sim.flags[side];
+      const baseZ = f.state === 'CARRIED' ? 32 : 0;
+      const pBot = project3D(f.x, f.y, baseZ, tp);
+      const pTop = project3D(f.x, f.y, baseZ + 88, tp);
+      if (!pBot || !pTop) continue;
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = Math.max(2, 3.5 * pBot.persp * 0.45);
+      ctx.beginPath();
+      ctx.moveTo(pBot.sx + shakeX, pBot.sy + shakeY);
+      ctx.lineTo(pTop.sx + shakeX, pTop.sy + shakeY);
+      ctx.stroke();
+      const fw = Math.max(14, 34 * pTop.persp * 0.55);
+      const fh = Math.max(9, 20 * pTop.persp * 0.55);
+      const wave = Math.sin(sim.time * 9 + (side === 'ally' ? 0 : 2)) * 4;
+      ctx.fillStyle = side === 'ally' ? '#0ea5e9' : '#ef4444';
+      ctx.beginPath();
+      ctx.moveTo(pTop.sx + shakeX, pTop.sy + shakeY);
+      ctx.lineTo(pTop.sx + shakeX + fw, pTop.sy + shakeY + fh * 0.45 + wave);
+      ctx.lineTo(pTop.sx + shakeX, pTop.sy + shakeY + fh);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(side === 'ally' ? '🚩 BLUE FLAG' : '🚩 RED FLAG', pTop.sx + shakeX, pTop.sy + shakeY - 6);
+    }
   }
 
   // 7. 3D Perspective Explosions & Smoke Plumes

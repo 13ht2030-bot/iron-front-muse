@@ -275,6 +275,48 @@ def make_supply_truck_volume(faction="ally"):
     return vol
 
 
+def make_barricade_volume():
+    """Concrete anti-tank barrier with yellow/black hazard stripes & sandbags (28x14x11)."""
+    W, L, H = 28, 14, 11
+    vol = np.zeros((H, L, W, 4), dtype=np.uint8)
+    for z in range(H):
+        ins_y = 0 if z < 4 else (2 if z < 8 else 4)
+        shade = 0.78 + 0.22 * (z / (H - 1))
+        conc = (int(188 * shade), int(192 * shade), int(196 * shade), 255)
+        vol[z, ins_y:L - ins_y, 1:W - 1] = conc
+        # High-visibility yellow/black hazard stripes on mid slices
+        if z in (4, 5, 6):
+            for x in range(2, W - 2):
+                stripe = (245, 198, 28, 255) if ((x // 4) % 2 == 0) else (36, 40, 46, 255)
+                vol[z, ins_y, x] = stripe
+                vol[z, L - 1 - ins_y, x] = stripe
+    return vol
+
+
+def make_rock_volume():
+    """Chunky sunlit sandstone rock boulder for desert/urban cover (24x22x16)."""
+    W, L, H = 24, 22, 16
+    vol = np.zeros((H, L, W, 4), dtype=np.uint8)
+    cy, cx = L / 2.0, W / 2.0
+    for z in range(H):
+        t = z / (H - 1)
+        r_scale = 1.0 - 0.55 * (t ** 1.4)
+        col = (
+            int(np.clip(176 + 48 * t, 0, 255)),
+            int(np.clip(142 + 42 * t, 0, 255)),
+            int(np.clip(104 + 32 * t, 0, 255)),
+            255,
+        )
+        for y in range(L):
+            for x in range(W):
+                nx = (x - cx) / (W * 0.46 * r_scale)
+                ny = (y - cy) / (L * 0.46 * r_scale)
+                # Slightly craggy diamond/ellipse rock
+                if nx * nx + ny * ny + 0.14 * np.sin(x * 0.8 + z * 0.5) <= 1.0:
+                    vol[z, y, x] = col
+    return vol
+
+
 def save_slice_strip(vol, out_path):
     strip = np.concatenate(list(vol), axis=1)
     Image.fromarray(strip, "RGBA").save(out_path)
@@ -342,6 +384,9 @@ def main():
         manifest[f"hq_{faction}"] = save_slice_strip(make_hq_volume(faction), os.path.join(out_dir, f"hq_{faction}_slices.png"))
         manifest[f"supply_{faction}"] = save_slice_strip(make_supply_truck_volume(faction), os.path.join(out_dir, f"supply_{faction}_slices.png"))
         manifest[f"inf_{faction}"] = save_slice_strip(make_infantry_volume(faction), os.path.join(out_dir, f"inf_{faction}_slices.png"))
+
+    manifest["obs_barricade"] = save_slice_strip(make_barricade_volume(), os.path.join(out_dir, "obs_barricade_slices.png"))
+    manifest["obs_rock"] = save_slice_strip(make_rock_volume(), os.path.join(out_dir, "obs_rock_slices.png"))
 
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)

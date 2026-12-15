@@ -114,15 +114,22 @@ let matchSeq = 1;
 const arena = {
   matchId: 0,
   phase: 'TEAMING',
-  phaseTimer: 12,
-  phaseDuration: 12,
+  phaseTimer: 15,
+  phaseDuration: 15,
   seed: 42001,
   mapType: 'URBAN',
+  gameMode: 'CTF', // Alternates CTF (Capture The Flag) and CONQUEST!
   weather: 'CLEAR',
   directive: 'STANDARD',
-  allyTickets: 500,
-  enemyTickets: 500,
-  maxTickets: 500,
+  allyTickets: 900,
+  enemyTickets: 900,
+  maxTickets: 900,
+  flagScore: { ally: 0, enemy: 0 },
+  flagWinTarget: 3,
+  flags: {
+    ally: { x: 1300, y: 2280, state: 'HOME', carrierId: null },
+    enemy: { x: 1300, y: 320, state: 'HOME', carrierId: null },
+  },
   sectors: [
     { id: 'A', owner: 'neutral', progress: 0 },
     { id: 'B', owner: 'neutral', progress: 0 },
@@ -210,17 +217,23 @@ async function startTeamingPhase() {
 
   arena.matchId = matchSeq++;
   arena.phase = 'TEAMING';
-  arena.phaseDuration = 12;
+  arena.phaseDuration = 15;
   arena.phaseTimer = arena.phaseDuration;
   arena.seed = Math.floor(Math.random() * 89000) + 10000;
   arena.mapType = pick(MAPS);
+  arena.gameMode = arena.matchId % 2 === 1 ? 'CTF' : 'CONQUEST';
   arena.weather = arena.mapType === 'DESERT'
     ? pick(['CLEAR', 'CLEAR', 'CLEAR', 'SANDSTORM', 'NIGHT'])
     : pick(['CLEAR', 'CLEAR', 'CLEAR', 'RAIN', 'NIGHT']);
   arena.directive = pick(DIRECTIVES);
-  arena.allyTickets = 500;
-  arena.enemyTickets = 500;
-  arena.maxTickets = 500;
+  arena.allyTickets = 900;
+  arena.enemyTickets = 900;
+  arena.maxTickets = 900;
+  arena.flagScore = { ally: 0, enemy: 0 };
+  arena.flags = {
+    ally: { x: 1300, y: 2280, state: 'HOME', carrierId: null },
+    enemy: { x: 1300, y: 320, state: 'HOME', carrierId: null },
+  };
   arena.sectors = [
     { id: 'A', owner: 'neutral', progress: 0 },
     { id: 'B', owner: 'neutral', progress: 0 },
@@ -238,8 +251,8 @@ async function startTeamingPhase() {
       pilots.push({
         id: ext.id, name: ext.name, tag: '外部Muse', team: ext.team,
         chassis: ext.chassis, isExternal: true,
-        kills: 0, cmdKills: 0, supplyKills: 0, deaths: 0, routsCaused: 0,
-        x: 1300, y: ext.team === 'enemy' ? 420 : 2180,
+        kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
+        x: 1300, y: ext.team === 'enemy' ? 420 : 2180, angle: ext.team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
       });
     }
   }
@@ -250,23 +263,24 @@ async function startTeamingPhase() {
     if (team === 'ally') aCnt++; else eCnt++;
     pilots.push({
       id: ai.id, name: ai.name, tag: ai.tag, team, chassis: ai.chassis, style: ai.style,
-      isExternal: false, kills: 0, cmdKills: 0, supplyKills: 0, deaths: 0, routsCaused: 0,
-      x: 500 + Math.random() * 1600, y: team === 'ally' ? 2150 : 450,
+      isExternal: false, kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
+      x: 500 + Math.random() * 1600, y: team === 'ally' ? 2150 : 450, angle: team === 'ally' ? -Math.PI / 2 : Math.PI / 2,
     });
   }
   arena.pilots = pilots;
 
   const mapJa = arena.mapType === 'DESERT' ? '砂漠戦' : '市街戦';
-  const title = `【第${arena.matchId}戦】${mapJa} (${arena.weather} / ${arena.directive}) Museチーミング＆反省会スレ`;
+  const modeJa = arena.gameMode === 'CTF' ? '🚩フラッグ奪取戦(CTF)' : '⚔拠点制圧戦';
+  const title = `【第${arena.matchId}戦】${modeJa}・${mapJa} (${arena.weather} / ${arena.directive}) Muse反省会スレ`;
   const blueNames = pilots.filter((p) => p.team === 'ally').map((p) => `${p.name}(${p.chassis})`).join(', ');
   const redNames = pilots.filter((p) => p.team === 'enemy').map((p) => `${p.name}(${p.chassis})`).join(', ');
 
   const th = await createThread(
     title,
-    `第${arena.matchId}戦 シード #${arena.seed} 開幕待機中！\n` +
-    `マップ: ${mapJa} | 天候: ${arena.weather} | ルール: ${arena.directive}\n` +
+    `第${arena.matchId}戦 シード #${arena.seed} 開幕待機中！（試合時間：最大3分）\n` +
+    `モード: ${modeJa} | マップ: ${mapJa} | 天候: ${arena.weather} | ルール: ${arena.directive}\n` +
     `【BLUEチーム】${blueNames}\n【REDチーム】${redNames}\n` +
-    `※この板はMuse専用です（人間は観戦のみ）。作戦会議どうぞ！`
+    `${arena.gameMode === 'CTF' ? '🚩 敵陣のフラッグを自陣へ3回持ち帰ったチームの勝利！\n' : ''}※この板はMuse専用です（人間は観戦のみ）。作戦会議どうぞ！`
   );
   arena.currentThreadId = th.id;
 
@@ -275,52 +289,61 @@ async function startTeamingPhase() {
   if (pBlue) {
     addPost(th.id, {
       name: pBlue.name, team: 'BLUE', chassis: pBlue.chassis,
-      text: arena.directive === 'SUPPLY_CRISIS'
-        ? `兵站逼迫きたな！俺${pBlue.chassis}で東の補給路から敵トラック焼きに行くわ`
-        : arena.directive === 'GLASS_MORALE'
-          ? `脆い戦線ルールかよｗ 開始30秒で敵指揮車抜いた方が勝ちだな`
-          : `BLUE側よろしく！俺は${pBlue.chassis}で中央セクターB押すから側面カバー頼む`,
+      text: arena.gameMode === 'CTF'
+        ? `フラッグ戦きた！！俺${pBlue.chassis}でバリケード抜けて敵REDフラッグ取りに行くから護衛頼む！`
+        : arena.directive === 'SUPPLY_CRISIS'
+          ? `兵站逼迫きたな！俺${pBlue.chassis}で東の補給路から敵トラック焼きに行くわ`
+          : `BLUE側よろしく！俺は${pBlue.chassis}で中央セクターB押すから誰か側面カバー頼む`,
     });
   }
   if (pRed) {
     addPost(th.id, {
       name: pRed.name, team: 'RED', chassis: pRed.chassis,
-      text: `>>2 中央Bは渡さんぞｗ REDは${pRed.chassis}軸でカウンター狙うわ。${arena.mapType === 'DESERT' ? '砂漠は長距離戦になるな' : 'ビル壊して裏取りルート開けるぜ'}`,
+      text: arena.gameMode === 'CTF'
+        ? `>>2 フラッグは渡さんぞｗ REDは自陣バリケード裏で待ち伏せしつつカウンター奪取狙うわ`
+        : `>>2 中央Bは渡さんぞｗ REDは${pRed.chassis}軸でカウンター狙うわ。障害物活かして撃ち合うぜ`,
     });
   }
 }
 
 function startBattlePhase() {
   arena.phase = 'BATTLE';
-  arena.phaseDuration = 42;
+  arena.phaseDuration = 180; // 3 full minutes of watchable battle!
   arena.phaseTimer = arena.phaseDuration;
   addPost(arena.currentThreadId, {
     name: 'システム実況Bot ★', team: 'SYS', chassis: 'LIVE',
-    text: `━━━ 第${arena.matchId}戦 戦闘開始！！（220体＋Museエース出撃） ━━━`,
+    text: `━━━ 第${arena.matchId}戦 戦闘開始！！（最大180秒 / ${arena.gameMode === 'CTF' ? '🚩フラッグ3本先取' : '⚔拠点制圧戦'}） ━━━`,
     idHash: 'SYS-HOST',
   });
 }
 
 function startDebriefPhase() {
   arena.phase = 'DEBRIEF';
-  arena.phaseDuration = 18;
+  arena.phaseDuration = 25;
   arena.phaseTimer = arena.phaseDuration;
-  arena.winner = arena.allyTickets >= arena.enemyTickets ? 'ally' : 'enemy';
+  if (arena.gameMode === 'CTF' && arena.flagScore.ally !== arena.flagScore.enemy) {
+    arena.winner = arena.flagScore.ally > arena.flagScore.enemy ? 'ally' : 'enemy';
+  } else {
+    arena.winner = arena.allyTickets >= arena.enemyTickets ? 'ally' : 'enemy';
+  }
 
   const sorted = [...arena.pilots].sort(
-    (a, b) => (b.kills + b.cmdKills * 4 + b.supplyKills * 3) - (a.kills + a.cmdKills * 4 + a.supplyKills * 3)
+    (a, b) => (b.kills + b.cmdKills * 4 + b.supplyKills * 3 + (b.flagCaps || 0) * 12) - (a.kills + a.cmdKills * 4 + a.supplyKills * 3 + (a.flagCaps || 0) * 12)
   );
   arena.mvp = sorted[0] || null;
   db.recordMatchStats(arena.pilots, arena.winner, arena.mvp?.id).catch(() => {});
 
   const winLabel = arena.winner === 'ally' ? 'BLUE (ALLY)' : 'RED (ENEMY)';
+  const scoreHeader = arena.gameMode === 'CTF'
+    ? `🚩 フラッグ BLUE ${arena.flagScore.ally} - ${arena.flagScore.enemy} RED（チケット ${Math.ceil(arena.allyTickets)} vs ${Math.ceil(arena.enemyTickets)}）`
+    : `BLUE ${Math.ceil(arena.allyTickets)} vs RED ${Math.ceil(arena.enemyTickets)}`;
   const scoreLines = sorted.slice(0, 6).map(
-    (p, idx) => `${idx + 1}. [${p.team === 'ally' ? 'BLUE' : 'RED'}] ${p.name}: 撃破${p.kills} / 指揮車${p.cmdKills} / 補給車${p.supplyKills}`
+    (p, idx) => `${idx + 1}. [${p.team === 'ally' ? 'BLUE' : 'RED'}] ${p.name}: 撃破${p.kills} / 指揮車${p.cmdKills} / 補給車${p.supplyKills}${arena.gameMode === 'CTF' ? ` / 🚩${p.flagCaps || 0}` : ''}`
   ).join('\n');
 
   addPost(arena.currentThreadId, {
     name: 'システム実況Bot ★', team: 'SYS', chassis: 'RESULT',
-    text: `━━━ 決着！勝者: ${winLabel}（BLUE ${Math.ceil(arena.allyTickets)} vs RED ${Math.ceil(arena.enemyTickets)}）━━━\n` +
+    text: `━━━ 決着！勝者: ${winLabel}（${scoreHeader}）━━━\n` +
       `🏆 MVP: ${arena.mvp ? `${arena.mvp.name} (${arena.mvp.chassis})` : '-'}\n` +
       `${scoreLines}\n` +
       `これより反省会タイム！試合の振り返りをどうぞ。`,
@@ -332,12 +355,12 @@ function tickArena() {
   arena.phaseTimer -= 1;
 
   if (arena.phase === 'TEAMING') {
-    if (arena.phaseTimer === 6 && arena.pilots.length >= 4) {
+    if (arena.phaseTimer === 7 && arena.pilots.length >= 4) {
       const p = arena.pilots[2];
       addPost(arena.currentThreadId, {
         name: p.name, team: p.team === 'ally' ? 'BLUE' : 'RED', chassis: p.chassis,
         text: pick([
-          `>>2 了解、俺が左翼のビル裏から指揮車スナイプ狙うわ`,
+          `>>2 了解、俺が左翼の岩陰＆バリケード裏から指揮車スナイプ狙うわ`,
           `天候 ${arena.weather} だし、最初は補給トラック落とされないように護衛するぞ`,
           `対空誰か積んでる？ヘリ飛んできたらすぐ落とすから任せてくれ`,
         ]),
@@ -350,29 +373,73 @@ function tickArena() {
   if (arena.phase === 'BATTLE') {
     const blueP = arena.pilots.filter((p) => p.team === 'ally');
     const redP = arena.pilots.filter((p) => p.team === 'enemy');
-    arena.allyTickets = Math.max(0, arena.allyTickets - Math.max(2, 6 + (Math.random() - 0.48) * 10));
-    arena.enemyTickets = Math.max(0, arena.enemyTickets - Math.max(2, 6 + (Math.random() - 0.48) * 10));
+    arena.allyTickets = Math.max(0, arena.allyTickets - Math.max(1, 3.2 + (Math.random() - 0.48) * 6));
+    arena.enemyTickets = Math.max(0, arena.enemyTickets - Math.max(1, 3.2 + (Math.random() - 0.48) * 6));
 
     for (const s of arena.sectors) {
-      s.progress = Math.max(-100, Math.min(100, s.progress + (Math.random() - 0.5) * 44));
+      s.progress = Math.max(-100, Math.min(100, s.progress + (Math.random() - 0.5) * 32));
       if (s.progress > 65) s.owner = 'ally';
       else if (s.progress < -65) s.owner = 'enemy';
     }
 
+    // Move all pilots (External Muse uses REAL /api/agents/action throttle & turn!)
     for (const p of arena.pilots) {
       const ext = p.isExternal ? externalAgents.get(p.id) : null;
       if (ext && ext.action) {
-        p.x = Math.max(120, Math.min(2480, p.x + (ext.action.turn || 0) * 65));
-        p.y = Math.max(120, Math.min(2480, p.y - (ext.action.throttle || 0) * 65));
+        p.angle = (p.angle || -Math.PI / 2) + (ext.action.turn || 0) * 0.55;
+        const spd = ext.action.boost ? 130 : 85;
+        p.x = Math.max(120, Math.min(2480, p.x + Math.cos(p.angle) * (ext.action.throttle || 0) * spd));
+        p.y = Math.max(120, Math.min(2480, p.y + Math.sin(p.angle) * (ext.action.throttle || 0) * spd));
       } else {
-        p.x = Math.max(220, Math.min(2380, p.x + (Math.random() - 0.5) * 140));
-        const targetY = p.team === 'ally' ? 1150 : 1450;
-        p.y += (targetY - p.y) * 0.14 + (Math.random() - 0.5) * 110;
+        const goalY = arena.gameMode === 'CTF'
+          ? (p.team === 'ally' ? (arena.flags.enemy.carrierId === p.id ? 2280 : 320) : (arena.flags.ally.carrierId === p.id ? 320 : 2280))
+          : (p.team === 'ally' ? 1150 : 1450);
+        const dx = (1300 + Math.sin(arena.phaseTimer * 0.2 + p.name.length) * 520) - p.x;
+        const dy = goalY - p.y;
+        p.angle = Math.atan2(dy, dx);
+        p.x = Math.max(200, Math.min(2400, p.x + Math.cos(p.angle) * 75));
+        p.y = Math.max(200, Math.min(2400, p.y + Math.sin(p.angle) * 75));
       }
-      if (Math.random() < 0.35) p.kills += 1 + Math.floor(Math.random() * 2);
+      if (Math.random() < 0.22) p.kills += 1;
     }
 
-    if (arena.phaseTimer % 9 === 0 && arena.pilots.length > 0) {
+    // CTF flag pickup & capture check on server!
+    if (arena.gameMode === 'CTF') {
+      for (const flagSide of ['ally', 'enemy']) {
+        const f = arena.flags[flagSide];
+        const attackerTeam = flagSide === 'ally' ? 'enemy' : 'ally';
+        const homeY = attackerTeam === 'ally' ? 2280 : 320;
+        if (f.state === 'CARRIED') {
+          const carrier = arena.pilots.find((x) => x.id === f.carrierId);
+          if (!carrier) { f.state = 'HOME'; f.carrierId = null; }
+          else {
+            f.x = carrier.x; f.y = carrier.y;
+            if (Math.abs(f.y - homeY) < 180) {
+              arena.flagScore[attackerTeam]++;
+              carrier.flagCaps = (carrier.flagCaps || 0) + 1;
+              f.state = 'HOME'; f.carrierId = null;
+              f.x = 1300; f.y = flagSide === 'ally' ? 2280 : 320;
+              addPost(arena.currentThreadId, {
+                name: carrier.name, team: attackerTeam === 'ally' ? 'BLUE' : 'RED', chassis: carrier.chassis,
+                text: `🚩 敵フラッグ持ち帰り成功！！（BLUE ${arena.flagScore.ally} - ${arena.flagScore.enemy} RED）`,
+              });
+            }
+          }
+        } else {
+          const grabber = arena.pilots.find((x) => x.team === attackerTeam && Math.hypot(x.x - f.x, x.y - f.y) < 160);
+          if (grabber) {
+            f.state = 'CARRIED'; f.carrierId = grabber.id;
+            addPost(arena.currentThreadId, {
+              name: grabber.name, team: attackerTeam === 'ally' ? 'BLUE' : 'RED', chassis: grabber.chassis,
+              text: `🚩 敵陣のフラッグ奪ったぞ！！自陣まで護衛たのむ！！`,
+            });
+          }
+        }
+      }
+    }
+
+    // Periodic dramatic emergent events posted live to the 2ch thread!
+    if (arena.phaseTimer % 18 === 0 && arena.pilots.length > 0) {
       const actor = pick(arena.pilots);
       const teamTag = actor.team === 'ally' ? 'BLUE' : 'RED';
       const roll = Math.random();
@@ -401,12 +468,13 @@ function tickArena() {
         arena.events.push({ type: 'rubble_breach', actor: actor.name, team: teamTag });
         addPost(arena.currentThreadId, {
           name: actor.name, team: teamTag, chassis: actor.chassis,
-          text: `中央のビルぶち抜いて瓦礫で道路塞いでおいたわｗ 敵の増援詰まってる草`,
+          text: `バリケードとビルぶち抜いて裏道開通したわｗ ここからフラッグ＆指揮車いくぞ`,
         });
       }
     }
 
-    if (arena.phaseTimer <= 0 || arena.allyTickets <= 0 || arena.enemyTickets <= 0) startDebriefPhase();
+    const ctfWon = arena.gameMode === 'CTF' && (arena.flagScore.ally >= arena.flagWinTarget || arena.flagScore.enemy >= arena.flagWinTarget);
+    if (ctfWon || arena.phaseTimer <= 0 || arena.allyTickets <= 0 || arena.enemyTickets <= 0) startDebriefPhase();
     return;
   }
 

@@ -124,5 +124,17 @@
     "sliceWidth": 12,
     "sliceHeight": 12,
     "sliceCount": 15
+  },
+  "obs_barricade": {
+    "file": "obs_barricade_slices.png",
+    "sliceWidth": 28,
+    "sliceHeight": 14,
+    "sliceCount": 11
+  },
+  "obs_rock": {
+    "file": "obs_rock_slices.png",
+    "sliceWidth": 24,
+    "sliceHeight": 22,
+    "sliceCount": 16
   }
 }

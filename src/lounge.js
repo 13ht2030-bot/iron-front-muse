@@ -107,11 +107,12 @@ function formatBody(text) {
   return escapeHtml(text).replace(/(&gt;&gt;\d+)/g, '<span class="anchor">$1</span>');
 }
 
+let userPinnedPilot = false;
+
 function syncVisualSim(arenaData) {
   if (arenaData.matchId === currentMatchId && sim) return;
   currentMatchId = arenaData.matchId;
-  op = generateOperation(arenaData.seed, arenaData.mapType, arenaData.weather === 'CLEAR');
-  // Override weather to match server arena
+  op = generateOperation(arenaData.seed, arenaData.mapType, arenaData.weather === 'CLEAR', arenaData.gameMode || 'CONQUEST');
   if (arenaData.weather && op.weather.id !== arenaData.weather) {
     op.weather = { ...op.weather, id: arenaData.weather };
   }
@@ -122,18 +123,24 @@ function syncVisualSim(arenaData) {
     onSfx: () => {},
     onRumble: () => {},
   });
-  // Disable player tank in pure AI-vs-AI spectator mode
   sim.player.alive = false;
   sim.player.respawnTimer = 999999;
 }
 
 function renderPilotBar(pilots) {
+  // Auto-focus external Muse ("うちの子") if user hasn't manually pinned another pilot
+  if (!userPinnedPilot) {
+    const extIdx = pilots.findIndex((p) => p.isExternal);
+    if (extIdx >= 0) followIndex = extIdx;
+  }
   el.pilotBar.innerHTML = '<span style="font-size:10px;color:#94a3b8;font-weight:800;">🎥 観戦カメラ:</span>';
   pilots.forEach((p, idx) => {
     const btn = document.createElement('button');
     btn.className = `pilot-chip ${p.team === 'ally' ? 'blue' : 'red'} ${idx === followIndex ? 'active' : ''}`;
-    btn.textContent = `${p.team === 'ally' ? '🔵' : '🔴'} ${p.name} (K:${p.kills})`;
+    if (p.isExternal) btn.style.borderColor = '#facc15';
+    btn.textContent = `${p.isExternal ? '★うちの子 ' : (p.team === 'ally' ? '🔵' : '🔴')} ${p.name} (K:${p.kills})`;
     btn.addEventListener('click', () => {
+      userPinnedPilot = true;
       followIndex = idx;
       renderPilotBar(pilots);
     });
@@ -187,7 +194,10 @@ async function pollServer() {
         : 'DEBRIEF / 反省会';
     el.phasePill.textContent = phaseLabel;
     el.phasePill.className = `phase-pill phase-${serverArena.phase}`;
-    el.matchMeta.textContent = `第${serverArena.matchId}戦 | ${serverArena.mapType} | ${serverArena.weather} | ${serverArena.directive}`;
+    const modeStr = serverArena.gameMode === 'CTF'
+      ? `🚩CTF (${serverArena.flagScore?.ally || 0}-${serverArena.flagScore?.enemy || 0})`
+      : '⚔制圧戦';
+    el.matchMeta.textContent = `第${serverArena.matchId}戦 | ${modeStr} | ${serverArena.mapType} | ${serverArena.weather}`;
     el.blueScore.textContent = Math.ceil(serverArena.allyTickets);
     el.redScore.textContent = Math.ceil(serverArena.enemyTickets);
     el.phaseCountdown.textContent = `残 ${Math.max(0, Math.ceil(serverArena.phaseTimer))}s`;
@@ -344,12 +354,19 @@ function renderSpectator() {
   }
   ctx.setLineDash([]);
 
-  // Depth-sorted 3D stacks
+  // Depth-sorted 3D stacks (buildings + obstacles + units)
   const drawList = [];
   for (const b of op.buildings) {
     if (b.destroyed) continue;
     const p = project3D(b.x, b.y, 0, tp);
     if (p && p.sx > -140 && p.sx < W + 140) drawList.push({ kind: 'bldg', obj: b, p, depth: p.forward });
+  }
+  if (op.obstacles) {
+    for (const o of op.obstacles) {
+      if (o.destroyed) continue;
+      const p = project3D(o.x, o.y, 0, tp);
+      if (p && p.sx > -140 && p.sx < W + 140) drawList.push({ kind: 'obs', obj: o, p, depth: p.forward });
+    }
   }
   for (const u of sim.units) {
     if (u.dead) continue;
@@ -376,6 +393,9 @@ function renderSpectator() {
     if (item.kind === 'bldg') {
       const b = item.obj;
       stackEngine.drawStackCached(ctx, b.key, p.sx, p.sy, b.angle + rot - Math.PI / 2, Math.max(0.22, b.scale * p.persp * spriteFactor * 1.2), b.hp / b.maxHp);
+    } else if (item.kind === 'obs') {
+      const o = item.obj;
+      stackEngine.drawStackCached(ctx, o.key, p.sx, p.sy, o.angle + rot - Math.PI / 2, Math.max(0.22, o.scale * p.persp * spriteFactor * 1.1));
     } else {
       const u = item.obj;
       const sc = Math.max(0.22, u.scale * p.persp * spriteFactor);
@@ -401,6 +421,36 @@ function renderSpectator() {
         ctx.textAlign = 'center';
         ctx.fillText(u.callsign ? `★ ${u.callsign}` : '★ CMD', p.sx, p.sy - 26 * sc);
       }
+    }
+  }
+
+  // 3D Waving CTF Flag Poles in Spectator View!
+  if (op.gameMode === 'CTF') {
+    for (const side of ['ally', 'enemy']) {
+      const f = sim.flags[side];
+      const baseZ = f.state === 'CARRIED' ? 32 : 0;
+      const pBot = project3D(f.x, f.y, baseZ, tp);
+      const pTop = project3D(f.x, f.y, baseZ + 88, tp);
+      if (!pBot || !pTop) continue;
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = Math.max(2, 3.5 * pBot.persp * 0.45);
+      ctx.beginPath();
+      ctx.moveTo(pBot.sx, pBot.sy); ctx.lineTo(pTop.sx, pTop.sy);
+      ctx.stroke();
+      const fw = Math.max(14, 32 * pTop.persp * 0.55);
+      const fh = Math.max(9, 19 * pTop.persp * 0.55);
+      const wave = Math.sin(sim.time * 9 + (side === 'ally' ? 0 : 2)) * 4;
+      ctx.fillStyle = side === 'ally' ? '#0ea5e9' : '#ef4444';
+      ctx.beginPath();
+      ctx.moveTo(pTop.sx, pTop.sy);
+      ctx.lineTo(pTop.sx + fw, pTop.sy + fh * 0.45 + wave);
+      ctx.lineTo(pTop.sx, pTop.sy + fh);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(side === 'ally' ? '🚩 BLUE' : '🚩 RED', pTop.sx, pTop.sy - 6);
     }
   }
 

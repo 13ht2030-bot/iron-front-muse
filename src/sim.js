@@ -156,6 +156,14 @@ export class GameSim {
     this.hitstop = 0;
     this.sandstormPulse = 0; // Desert dynamic sandstorm waves
 
+    // Capture The Flag (CTF) mode state
+    this.flagScore = { ally: 0, enemy: 0 };
+    this.flagWinTarget = 3;
+    this.flags = {
+      ally: { x: operation.allyHQ.x, y: operation.allyHQ.y - 68, homeX: operation.allyHQ.x, homeY: operation.allyHQ.y - 68, state: 'HOME', carrier: null },
+      enemy: { x: operation.enemyHQ.x, y: operation.enemyHQ.y + 68, homeX: operation.enemyHQ.x, homeY: operation.enemyHQ.y + 68, state: 'HOME', carrier: null },
+    };
+
     this.stats = {
       kills: 0,
       cmdKills: 0,
@@ -388,8 +396,9 @@ export class GameSim {
     // 5. Update Bullets & Collisions
     this._updateBullets(dt);
 
-    // 6. Update Sectors & Reinforcements
+    // 6. Update Sectors, CTF Flags & Reinforcements
     this._updateSectorsAndWaves(dt);
+    if (this.op.gameMode === 'CTF') this._updateCTF(dt);
 
     // 7. Update Particles
     this._updateParticles(dt);
@@ -403,8 +412,18 @@ export class GameSim {
       this.units.length = w;
     }
 
-    // 9. Win/Loss checks
-    if (this.op.enemyHQ.hp <= 0 || this.enemyTickets <= 0) {
+    // 9. Win/Loss checks (CTF: first to 3 flag captures OR HQ/tickets)
+    if (this.op.gameMode === 'CTF') {
+      if (this.flagScore.ally >= this.flagWinTarget || this.enemyTickets <= 0) {
+        this.ended = true;
+        this.winner = 'ally';
+        this.cb.onEnd('ally', this.stats, this.time);
+      } else if (this.flagScore.enemy >= this.flagWinTarget || this.allyTickets <= 0) {
+        this.ended = true;
+        this.winner = 'enemy';
+        this.cb.onEnd('enemy', this.stats, this.time);
+      }
+    } else if (this.op.enemyHQ.hp <= 0 || this.enemyTickets <= 0) {
       this.ended = true;
       this.winner = 'ally';
       this.cb.onEnd('ally', this.stats, this.time);
@@ -800,8 +819,26 @@ export class GameSim {
       const sec = this.op.sectors[u.targetSector];
       let goalX = targetHQ.x;
       let goalY = targetHQ.y;
-      if (sec && sec.owner !== u.faction) { goalX = sec.x; goalY = sec.y; }
-      if (u.type === 'cmd') goalY += isAlly ? 110 : -110;
+      if (this.op.gameMode === 'CTF') {
+        const enemyFlag = isAlly ? this.flags.enemy : this.flags.ally;
+        const ownFlag = isAlly ? this.flags.ally : this.flags.enemy;
+        if (enemyFlag.carrier === u) {
+          // Sprint straight back to home HQ with the stolen flag!
+          goalX = homeHQ.x;
+          goalY = homeHQ.y;
+        } else if (ownFlag.state !== 'HOME' && u.id % 2 === 0) {
+          // Intercept enemy flag carrier or recover dropped own flag
+          goalX = ownFlag.x;
+          goalY = ownFlag.y;
+        } else if (enemyFlag.state !== 'CARRIED') {
+          // Push to steal the enemy flag!
+          goalX = enemyFlag.x;
+          goalY = enemyFlag.y;
+        }
+      } else {
+        if (sec && sec.owner !== u.faction) { goalX = sec.x; goalY = sec.y; }
+        if (u.type === 'cmd') goalY += isAlly ? 110 : -110;
+      }
 
       let desiredAng = Math.atan2(goalY - u.y, goalX - u.x);
       let moveFactor = 1.0;
@@ -893,6 +930,94 @@ export class GameSim {
         u.y = b.y + (dy / d) * minD;
       }
     }
+    const obs = this.op.obstacles;
+    if (obs) {
+      for (let i = 0; i < obs.length; i++) {
+        const o = obs[i];
+        if (o.destroyed) continue;
+        const minD = ur + o.radius;
+        const dx = u.x - o.x;
+        if (dx > minD || dx < -minD) continue;
+        const dy = u.y - o.y;
+        if (dy > minD || dy < -minD) continue;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < minD * minD && d2 > 0.01) {
+          const d = Math.sqrt(d2);
+          u.x = o.x + (dx / d) * minD;
+          u.y = o.y + (dy / d) * minD;
+        }
+      }
+    }
+  }
+
+  _updateCTF(dt) {
+    // Sync carried flag position & handle pickup / drop / return / capture!
+    for (const flagSide of ['ally', 'enemy']) {
+      const f = this.flags[flagSide];
+      const enemySide = flagSide === 'ally' ? 'enemy' : 'ally';
+      const enemyHQ = enemySide === 'ally' ? this.op.allyHQ : this.op.enemyHQ;
+
+      if (f.state === 'CARRIED') {
+        const c = f.carrier;
+        const alive = c === this.player ? c.alive : (c && !c.dead);
+        if (!alive) {
+          f.state = 'DROPPED';
+          f.carrier = null;
+          this.cb.onEvent(`🚩 ${flagSide === 'ally' ? 'BLUE' : 'RED'}フラッグが戦場に落下！`, enemySide === 'ally' ? 'enemy' : 'ally');
+        } else {
+          f.x = c.x;
+          f.y = c.y;
+          // Check capture at carrier's home base!
+          if (Math.hypot(f.x - enemyHQ.x, f.y - enemyHQ.y) < 120) {
+            this.flagScore[enemySide]++;
+            f.state = 'HOME';
+            f.carrier = null;
+            f.x = f.homeX;
+            f.y = f.homeY;
+            this.cb.onSfx('levelup');
+            const carrierName = c === this.player ? 'プレイヤー' : (c.callsign || `${enemySide.toUpperCase()}戦車`);
+            if (c === this.player) this.grantXp(120);
+            this.cb.onEvent(
+              `🚩 フラッグ奪還成功！！ ${carrierName} が敵フラッグを持ち帰った！（BLUE ${this.flagScore.ally} - ${this.flagScore.enemy} RED）`,
+              enemySide === 'ally' ? 'ally' : 'enemy'
+            );
+          }
+        }
+      } else {
+        // HOME or DROPPED: check if enemy picks it up, or friendly returns a dropped flag
+        if (flagSide === 'enemy' && this.player.alive && Math.hypot(this.player.x - f.x, this.player.y - f.y) < 46) {
+          f.state = 'CARRIED';
+          f.carrier = this.player;
+          this.cb.onEvent('🚩 敵REDフラッグを奪取！自陣BLUE HQへ持ち帰れ！', 'ally');
+          continue;
+        }
+        if (flagSide === 'ally' && f.state === 'DROPPED' && this.player.alive && Math.hypot(this.player.x - f.x, this.player.y - f.y) < 46) {
+          f.state = 'HOME';
+          f.x = f.homeX;
+          f.y = f.homeY;
+          this.grantXp(40);
+          this.cb.onEvent('🛡 味方BLUEフラッグを自陣へ回収！', 'ally');
+          continue;
+        }
+        const near = this.grid.query(f.x, f.y, 44, this.queryBuf);
+        for (const u of near) {
+          if (u.dead || u.alt > 0 || u.type === 'supply' || u.state === 'ROUT') continue;
+          if (u.faction === enemySide && (u.type === 'tank' || u.type === 'cmd')) {
+            f.state = 'CARRIED';
+            f.carrier = u;
+            const label = u.callsign || (enemySide === 'ally' ? 'BLUE戦車' : 'RED戦車');
+            this.cb.onEvent(`🚩 ${label} が${flagSide === 'ally' ? '味方BLUE' : '敵RED'}フラッグを奪取！`, enemySide === 'ally' ? 'ally' : 'enemy');
+            break;
+          } else if (u.faction === flagSide && f.state === 'DROPPED') {
+            f.state = 'HOME';
+            f.x = f.homeX;
+            f.y = f.homeY;
+            this.cb.onEvent(`🛡 ${flagSide === 'ally' ? 'BLUE' : 'RED'}フラッグが自陣へ帰還！`, flagSide === 'ally' ? 'ally' : 'enemy');
+            break;
+          }
+        }
+      }
+    }
   }
 
   _updateBullets(dt) {
@@ -918,6 +1043,29 @@ export class GameSim {
             if (b.pierce > 0) b.pierce--;
             else hit = true;
             break;
+          }
+        }
+        if (!hit && this.op.obstacles) {
+          for (let j = 0; j < this.op.obstacles.length; j++) {
+            const o = this.op.obstacles[j];
+            if (o.destroyed) continue;
+            const dx = b.x - o.x;
+            const dy = b.y - o.y;
+            if (dx * dx + dy * dy < o.radius * o.radius) {
+              if (o.destructible) {
+                o.hp -= b.dmg;
+                this.spawnParticle(b.x, b.y, '#e2e8f0', 0.3, 6, 1);
+                if (o.hp <= 0) {
+                  o.destroyed = true;
+                  this.op.stampCrater(o.x, o.y, o.radius * 1.1, false);
+                  this.spawnExplosion(o.x, o.y, 32, '#f97316');
+                }
+              } else {
+                this.spawnParticle(b.x, b.y, '#d6b88e', 0.25, 5, 1);
+              }
+              hit = true;
+              break;
+            }
           }
         }
       }

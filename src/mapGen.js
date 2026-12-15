@@ -110,7 +110,7 @@ export const DIRECTIVES = [
 
 export const WORLD_SIZE = 2600;
 
-export function generateOperation(seed = Math.floor(Math.random() * 90000) + 10000, mapChoice = 'RANDOM', forceClear = false) {
+export function generateOperation(seed = Math.floor(Math.random() * 90000) + 10000, mapChoice = 'RANDOM', forceClear = false, gameMode = 'CONQUEST') {
   const rng = mulberry32(seed);
   const mapType = mapChoice === 'RANDOM' ? (rng() < 0.5 ? 'URBAN' : 'DESERT') : mapChoice;
   const isDesert = mapType === 'DESERT';
@@ -136,6 +136,7 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
   const hRoads = [680, WORLD_SIZE * 0.5, WORLD_SIZE - 680];
 
   const buildings = [];
+  const obstacles = []; // Anti-tank barricades (destructible) & rock boulders (solid cover)
   const rubbleZones = []; // Populated when buildings collapse -> slows Supply Trucks!
 
   const styles = isDesert
@@ -165,7 +166,6 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
     return false;
   };
 
-  // Desert is more open with clustered oasis/outpost villages; Urban has dense city blocks
   const step = isDesert ? 185 : 155;
   const skipProb = isDesert ? 0.44 : 0.24;
   for (let gy = 340; gy <= WORLD_SIZE - 340; gy += step) {
@@ -178,17 +178,52 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
       const maxHp = Math.round(st.hp * directive.bldgHpMult);
       buildings.push({
         id: buildings.length,
-        x,
-        y,
-        key: st.key,
-        radius: st.radius,
-        scale: st.scale,
+        x, y, key: st.key, radius: st.radius, scale: st.scale,
         angle: (Math.floor(rng() * 4) * Math.PI) / 2,
-        hp: maxHp,
-        maxHp,
-        destroyed: false,
+        hp: maxHp, maxHp, destroyed: false,
       });
     }
+  }
+
+  // Place tactical obstacles (concrete roadblock barricades + solid rock cover)
+  const addObs = (x, y, key, angle, destructible) => {
+    if (Math.hypot(x - allyHQ.x, y - allyHQ.y) < 155 || Math.hypot(x - enemyHQ.x, y - enemyHQ.y) < 155) return;
+    for (const b of buildings) if (Math.hypot(x - b.x, y - b.y) < b.radius + 36) return;
+    for (const o of obstacles) if (Math.hypot(x - o.x, y - o.y) < 62) return;
+    obstacles.push({
+      id: obstacles.length,
+      x, y, key, angle,
+      radius: key === 'obs_barricade' ? 24 : 22,
+      scale: key === 'obs_barricade' ? 2.1 : 2.25,
+      hp: destructible ? 130 : 999999,
+      maxHp: destructible ? 130 : 999999,
+      destructible,
+      destroyed: false,
+    });
+  };
+
+  // Roadblock barricades (offset to one lane so tanks must weave or blast through!)
+  for (const rx of vRoads) {
+    for (const yPos of [580, 960, 1640, 2020]) {
+      const side = rng() < 0.5 ? -26 : 26;
+      addObs(rx + side, yPos + (rng() - 0.5) * 60, 'obs_barricade', 0, true);
+    }
+  }
+  // Defensive barricades guarding Flag / HQ approaches
+  for (const baseY of [420, WORLD_SIZE - 420]) {
+    addObs(WORLD_SIZE * 0.5 - 125, baseY, 'obs_barricade', 0.25, true);
+    addObs(WORLD_SIZE * 0.5 + 125, baseY, 'obs_barricade', -0.25, true);
+  }
+  // Rock boulders (indestructible hull-down cover across desert dunes & urban plazas)
+  const rockCount = isDesert ? 26 : 14;
+  for (let i = 0; i < rockCount; i++) {
+    const x = 220 + rng() * (WORLD_SIZE - 440);
+    const y = 360 + rng() * (WORLD_SIZE - 720);
+    let nearRoad = false;
+    for (const rx of vRoads) if (Math.abs(x - rx) < 64) nearRoad = true;
+    for (const ry of hRoads) if (Math.abs(y - ry) < 64) nearRoad = true;
+    if (nearRoad) continue;
+    addObs(x, y, 'obs_rock', rng() * Math.PI * 2, false);
   }
 
   // Bake ground canvas (1300x1300 representing 2600x2600)
@@ -279,12 +314,14 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
   return {
     seed,
     mapType,
+    gameMode,
     weather,
     directive,
     sectors,
     allyHQ,
     enemyHQ,
     buildings,
+    obstacles,
     rubbleZones,
     vRoads,
     hRoads,
