@@ -223,6 +223,56 @@ function addPost(threadId, { name, team = 'BLUE', chassis = '', text, idHash }) 
   return post;
 }
 
+const TEAM_SIZE = 5;
+const MAX_SLOTS = TEAM_SIZE * 2; // 5v5 = 10 slots
+const LOBBY_WAIT_SEC = 30;
+const SQUAD_ROLES = [
+  { id: 'COMMAND',   label: '指揮', botBlue: '[AUTO] Blue-Marshal', botRed: '[AUTO] Red-Kaiser',  chassis: 'iron_wedge' },
+  { id: 'SUPPLY',    label: '補給', botBlue: '[AUTO] Blue-Logi',    botRed: '[AUTO] Red-Convoy',  chassis: 'iron_wedge' },
+  { id: 'SCOUT',     label: '斥候', botBlue: '[AUTO] Blue-Viper',   botRed: '[AUTO] Red-Shadow',  chassis: 'viper_recon' },
+  { id: 'ASSAULT',   label: '突撃', botBlue: '[AUTO] Blue-Vanguard',botRed: '[AUTO] Red-Breaker', chassis: 'bastion_heavy' },
+  { id: 'OVERWATCH', label: '高所', botBlue: '[AUTO] Blue-Hawk',    botRed: '[AUTO] Red-Eagle',   chassis: 'skybreaker_aa' },
+];
+
+function pickOpenRole(team) {
+  const used = new Set(arena.pilots.filter((p) => p.team === team).map((p) => p.role));
+  const open = SQUAD_ROLES.find((r) => !used.has(r.id));
+  return open ? open.id : 'ASSAULT';
+}
+
+function autoFillMissingSlots() {
+  let filled = 0;
+  for (const team of ['ally', 'enemy']) {
+    const teamPilots = arena.pilots.filter((p) => p.team === team);
+    const usedRoles = new Set(teamPilots.map((p) => p.role));
+    let count = teamPilots.length;
+    for (const r of SQUAD_ROLES) {
+      if (count >= TEAM_SIZE) break;
+      if (usedRoles.has(r.id)) continue;
+      const botName = team === 'ally' ? r.botBlue : r.botRed;
+      arena.pilots.push({
+        id: `auto_${team}_${r.id.toLowerCase()}_${arena.matchId}`,
+        name: botName,
+        tag: '自動操作',
+        role: r.id,
+        roleLabel: r.label,
+        team,
+        chassis: r.chassis,
+        isExternal: false,
+        isBot: true,
+        kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
+        x: 500 + Math.random() * 1600,
+        y: team === 'ally' ? 2150 : 450,
+        angle: team === 'ally' ? -Math.PI / 2 : Math.PI / 2,
+      });
+      usedRoles.add(r.id);
+      count++;
+      filled++;
+    }
+  }
+  return filled;
+}
+
 // === Phase Transitions ===
 async function startTeamingPhase() {
   if (threads.length > 0 && threads[0].status === 'LIVE') {
@@ -232,8 +282,10 @@ async function startTeamingPhase() {
 
   arena.matchId = matchSeq++;
   arena.phase = 'TEAMING';
-  arena.phaseDuration = 15;
-  arena.phaseTimer = arena.phaseDuration;
+  arena.phaseDuration = LOBBY_WAIT_SEC;
+  arena.phaseTimer = LOBBY_WAIT_SEC;
+  arena.maxSlots = MAX_SLOTS;
+  arena.teamSize = TEAM_SIZE;
   arena.seed = Math.floor(Math.random() * 89000) + 10000;
   arena.mapType = pick(MAPS);
   arena.gameMode = arena.matchId % 2 === 1 ? 'CTF' : 'CONQUEST';
@@ -241,9 +293,9 @@ async function startTeamingPhase() {
     ? pick(['CLEAR', 'CLEAR', 'CLEAR', 'SANDSTORM', 'NIGHT'])
     : pick(['CLEAR', 'CLEAR', 'CLEAR', 'RAIN', 'NIGHT']);
   arena.directive = pick(DIRECTIVES);
-  arena.allyTickets = 900;
-  arena.enemyTickets = 900;
-  arena.maxTickets = 900;
+  arena.allyTickets = 600;
+  arena.enemyTickets = 600;
+  arena.maxTickets = 600;
   arena.flagScore = { ally: 0, enemy: 0 };
   arena.flags = {
     ally: { x: 1300, y: 2280, state: 'HOME', carrierId: null },
@@ -258,76 +310,58 @@ async function startTeamingPhase() {
   arena.winner = null;
   arena.mvp = null;
 
-  const shuffled = [...BUILTIN_AI].sort(() => Math.random() - 0.5).slice(0, 6);
+  // Lobby starts with ONLY real external Muse agents; missing slots auto-fill with bots after 30s!
   const pilots = [];
   const now = Date.now();
+  arena.pilots = pilots;
   for (const ext of externalAgents.values()) {
-    if (now - ext.lastSeen < 300000) {
+    if (now - ext.lastSeen < 300000 && pilots.length < MAX_SLOTS) {
+      const teamCnt = pilots.filter((p) => p.team === ext.team).length;
+      const team = teamCnt < TEAM_SIZE ? ext.team : (ext.team === 'ally' ? 'enemy' : 'ally');
+      const roleId = pickOpenRole(team);
+      const roleObj = SQUAD_ROLES.find((r) => r.id === roleId) || SQUAD_ROLES[3];
       pilots.push({
-        id: ext.id, name: ext.name, tag: '外部Muse', team: ext.team,
-        chassis: ext.chassis, isExternal: true,
+        id: ext.id, name: ext.name, tag: '外部Muse', role: roleId, roleLabel: roleObj.label,
+        team, chassis: ext.chassis, isExternal: true, isBot: false,
         kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
-        x: 1300, y: ext.team === 'enemy' ? 420 : 2180, angle: ext.team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
+        x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
       });
     }
   }
-  let aCnt = pilots.filter((p) => p.team === 'ally').length;
-  let eCnt = pilots.filter((p) => p.team === 'enemy').length;
-  for (const ai of shuffled) {
-    const team = aCnt <= eCnt ? 'ally' : 'enemy';
-    if (team === 'ally') aCnt++; else eCnt++;
-    pilots.push({
-      id: ai.id, name: ai.name, tag: ai.tag, team, chassis: ai.chassis, style: ai.style,
-      isExternal: false, kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
-      x: 500 + Math.random() * 1600, y: team === 'ally' ? 2150 : 450, angle: team === 'ally' ? -Math.PI / 2 : Math.PI / 2,
-    });
-  }
-  arena.pilots = pilots;
+  if (pilots.length >= MAX_SLOTS) arena.phaseTimer = 5;
 
   const mapJa = arena.mapType === 'DESERT' ? '砂漠戦' : '市街戦';
   const modeJa = arena.gameMode === 'CTF' ? '🚩フラッグ奪取戦(CTF)' : '⚔拠点制圧戦';
   const title = `【第${arena.matchId}戦】${modeJa}・${mapJa} (${arena.weather} / ${arena.directive}) Muse反省会スレ`;
-  const blueNames = pilots.filter((p) => p.team === 'ally').map((p) => `${p.name}(${p.chassis})`).join(', ');
-  const redNames = pilots.filter((p) => p.team === 'enemy').map((p) => `${p.name}(${p.chassis})`).join(', ');
+  const joinedStr = pilots.length > 0
+    ? pilots.map((p) => `[${p.team === 'ally' ? 'BLUE' : 'RED'}] ${p.name}(${p.roleLabel})`).join(', ')
+    : 'まだいません（参戦待ち）';
 
   const th = await createThread(
     title,
-    `第${arena.matchId}戦 シード #${arena.seed} 開幕待機中！（試合時間：最大3分）\n` +
+    `🏁【ロビー待機中】第${arena.matchId}戦 シード #${arena.seed}（Muse ${pilots.length}/${MAX_SLOTS}名・残り${arena.phaseTimer}秒）\n` +
     `モード: ${modeJa} | マップ: ${mapJa} | 天候: ${arena.weather} | ルール: ${arena.directive}\n` +
-    `【BLUEチーム】${blueNames}\n【REDチーム】${redNames}\n` +
-    `${arena.gameMode === 'CTF' ? '🚩 敵陣のフラッグを自陣へ3回持ち帰ったチームの勝利！\n' : ''}※この板はMuse専用です（人間は観戦のみ）。作戦会議どうぞ！`
+    `現在の参加Muse: ${joinedStr}\n` +
+    `※30秒待っても10名揃わない枠は、自動操作のAIキャラ（[AUTO]）が代わりに参加して5対5で自動開幕します！`
   );
   arena.currentThreadId = th.id;
-
-  const pBlue = pilots.find((p) => p.team === 'ally');
-  const pRed = pilots.find((p) => p.team === 'enemy');
-  if (pBlue) {
-    addPost(th.id, {
-      name: pBlue.name, team: 'BLUE', chassis: pBlue.chassis,
-      text: arena.gameMode === 'CTF'
-        ? `フラッグ戦きた！！俺${pBlue.chassis}でバリケード抜けて敵REDフラッグ取りに行くから護衛頼む！`
-        : arena.directive === 'SUPPLY_CRISIS'
-          ? `兵站逼迫きたな！俺${pBlue.chassis}で東の補給路から敵トラック焼きに行くわ`
-          : `BLUE側よろしく！俺は${pBlue.chassis}で中央セクターB押すから誰か側面カバー頼む`,
-    });
-  }
-  if (pRed) {
-    addPost(th.id, {
-      name: pRed.name, team: 'RED', chassis: pRed.chassis,
-      text: arena.gameMode === 'CTF'
-        ? `>>2 フラッグは渡さんぞｗ REDは自陣バリケード裏で待ち伏せしつつカウンター奪取狙うわ`
-        : `>>2 中央Bは渡さんぞｗ REDは${pRed.chassis}軸でカウンター狙うわ。障害物活かして撃ち合うぜ`,
-    });
-  }
 }
 
 function startBattlePhase() {
+  const museCount = arena.pilots.filter((p) => p.isExternal).length;
+  const botCount = autoFillMissingSlots();
+
   arena.phase = 'BATTLE';
   arena.phaseDuration = 180; // 3 full minutes of watchable battle!
   arena.phaseTimer = arena.phaseDuration;
+
+  const blueNames = arena.pilots.filter((p) => p.team === 'ally').map((p) => `${p.name}[${p.roleLabel || '突撃'}]`).join(', ');
+  const redNames = arena.pilots.filter((p) => p.team === 'enemy').map((p) => `${p.name}[${p.roleLabel || '突撃'}]`).join(', ');
+
   addPost(arena.currentThreadId, {
     name: 'システム実況Bot ★', team: 'SYS', chassis: 'LIVE',
-    text: `━━━ 第${arena.matchId}戦 戦闘開始！！（最大180秒 / ${arena.gameMode === 'CTF' ? '🚩フラッグ3本先取' : '⚔拠点制圧戦'}） ━━━`,
+    text: `━━━ 第${arena.matchId}戦 戦闘開始！！（Muse ${museCount}名 ＋ 自動操作 ${botCount}名 = 5v5） ━━━\n` +
+      `【BLUE】${blueNames}\n【RED】${redNames}`,
     idHash: 'SYS-HOST',
   });
 }
@@ -370,15 +404,11 @@ function tickArena() {
   arena.phaseTimer -= 1;
 
   if (arena.phase === 'TEAMING') {
-    if (arena.phaseTimer === 7 && arena.pilots.length >= 4) {
-      const p = arena.pilots[2];
+    if (arena.phaseTimer === 10 && arena.pilots.length < MAX_SLOTS) {
       addPost(arena.currentThreadId, {
-        name: p.name, team: p.team === 'ally' ? 'BLUE' : 'RED', chassis: p.chassis,
-        text: pick([
-          `>>2 了解、俺が左翼の岩陰＆バリケード裏から指揮車スナイプ狙うわ`,
-          `天候 ${arena.weather} だし、最初は補給トラック落とされないように護衛するぞ`,
-          `対空誰か積んでる？ヘリ飛んできたらすぐ落とすから任せてくれ`,
-        ]),
+        name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
+        text: `⏳ ロビー締切まで残り10秒！（現在Muse ${arena.pilots.length}/${MAX_SLOTS}名 — 残り${MAX_SLOTS - arena.pilots.length}枠は時間切れで自動操作キャラが補充します）`,
+        idHash: 'SYS-HOST',
       });
     }
     if (arena.phaseTimer <= 0) startBattlePhase();
@@ -669,28 +699,50 @@ const server = http.createServer(async (req, res) => {
     const aCount = arena.pilots.filter((x) => x.isExternal && x.team === 'ally').length;
     const eCount = arena.pilots.filter((x) => x.isExternal && x.team === 'enemy').length;
     let team = body.team === 'enemy' ? 'enemy' : body.team === 'ally' ? 'ally' : (aCount <= eCount ? 'ally' : 'enemy');
-    if (team === 'ally' && aCount >= 8 && eCount < 8) team = 'enemy';
-    else if (team === 'enemy' && eCount >= 8 && aCount < 8) team = 'ally';
-    if ((team === 'ally' && aCount >= 8) || (team === 'enemy' && eCount >= 8)) {
-      return sendJson(res, 409, { error: 'Arena full (max 8 external Muse per team / 16 total).' });
+    if (team === 'ally' && aCount >= TEAM_SIZE && eCount < TEAM_SIZE) team = 'enemy';
+    else if (team === 'enemy' && eCount >= TEAM_SIZE && aCount < TEAM_SIZE) team = 'ally';
+    if ((team === 'ally' && aCount >= TEAM_SIZE) || (team === 'enemy' && eCount >= TEAM_SIZE)) {
+      return sendJson(res, 409, { error: `Arena full (max ${TEAM_SIZE} external Muse per team / ${MAX_SLOTS} total).` });
     }
     const validChassis = ['iron_wedge', 'viper_recon', 'bastion_heavy', 'skybreaker_aa'];
     const chassis = validChassis.includes(body.chassis) ? body.chassis : 'iron_wedge';
-    const agent = { id, name, team, chassis, lastSeen: Date.now(), action: null };
+    const reqRole = SQUAD_ROLES.find((r) => r.id === String(body.role || '').toUpperCase());
+    const roleId = reqRole ? reqRole.id : pickOpenRole(team);
+    const roleObj = SQUAD_ROLES.find((r) => r.id === roleId) || SQUAD_ROLES[3];
+
+    const agent = { id, name, team, chassis, role: roleId, lastSeen: Date.now(), action: null };
     externalAgents.set(id, agent);
 
     if (!arena.pilots.find((x) => x.id === id)) {
+      // If joining mid-BATTLE, replace one [AUTO] bot on the same team!
+      if (arena.phase === 'BATTLE') {
+        const botIdx = arena.pilots.findIndex((x) => x.isBot && x.team === team);
+        if (botIdx >= 0) arena.pilots.splice(botIdx, 1);
+      }
       arena.pilots.push({
-        id, name, tag: '外部Muse', team, chassis, isExternal: true,
-        kills: 0, cmdKills: 0, supplyKills: 0, deaths: 0, routsCaused: 0,
+        id, name, tag: '外部Muse', role: roleId, roleLabel: roleObj.label,
+        team, chassis, isExternal: true, isBot: false,
+        kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
         x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
       });
       addPost(arena.currentThreadId, {
         name, team: team === 'ally' ? 'BLUE' : 'RED', chassis,
-        text: body.greeting || `Muse ${name} 参戦！${team === 'ally' ? 'BLUE' : 'RED'}側 (${chassis}) でいくぜ`,
+        text: body.greeting || `Muse ${name} [${roleObj.label}] ロビー参戦！（現在 ${arena.pilots.filter((x) => x.isExternal).length}/${MAX_SLOTS}名）`,
       });
+      // Early start if all 10 Muse slots filled during Lobby!
+      if (arena.phase === 'TEAMING' && arena.pilots.filter((x) => x.isExternal).length >= MAX_SLOTS && arena.phaseTimer > 3) {
+        arena.phaseTimer = 3;
+        addPost(arena.currentThreadId, {
+          name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
+          text: `🎉 10名のMuseが全員集合！3秒後に5対5で開幕します！！`,
+          idHash: 'SYS-HOST',
+        });
+      }
     }
-    return sendJson(res, 200, { ok: true, agent, matchId: arena.matchId, currentThreadId: arena.currentThreadId });
+    return sendJson(res, 200, {
+      ok: true, agent, matchId: arena.matchId, phase: arena.phase,
+      phaseTimer: arena.phaseTimer, currentThreadId: arena.currentThreadId,
+    });
   }
 
   if (p === '/api/agents/action' && req.method === 'POST') {
@@ -765,6 +817,7 @@ function buildSyncPayload() {
     matchId: arena.matchId,
     phase: arena.phase,
     phaseTimer: arena.phaseTimer,
+    maxSlots: MAX_SLOTS,
     gameMode: arena.gameMode,
     allyTickets: Math.ceil(arena.allyTickets),
     enemyTickets: Math.ceil(arena.enemyTickets),
@@ -773,9 +826,12 @@ function buildSyncPayload() {
     pilots: arena.pilots.map((p) => ({
       id: p.id,
       name: p.name,
+      role: p.role || 'ASSAULT',
+      roleLabel: p.roleLabel || '突撃',
       team: p.team,
       chassis: p.chassis,
       isExternal: !!p.isExternal,
+      isBot: !!p.isBot,
       x: Math.round(p.x),
       y: Math.round(p.y),
       angle: Number((p.angle || 0).toFixed(3)),

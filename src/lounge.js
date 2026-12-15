@@ -190,7 +190,7 @@ async function pollServer() {
     syncVisualSim(serverArena);
 
     const phaseLabel = serverArena.phase === 'TEAMING'
-      ? 'TEAMING / 作戦会議'
+      ? 'LOBBY / ロビー待機中'
       : serverArena.phase === 'BATTLE'
         ? 'LIVE BATTLE / 実況中'
         : 'DEBRIEF / 反省会';
@@ -204,11 +204,42 @@ async function pollServer() {
     el.redScore.textContent = Math.ceil(serverArena.enemyTickets);
     el.phaseCountdown.textContent = `残 ${Math.max(0, Math.ceil(serverArena.phaseTimer))}s`;
 
+    // Live 30s Lobby Overlay
+    const lobbyEl = document.getElementById('lobbyOverlay');
+    if (lobbyEl) {
+      const isLobby = serverArena.phase === 'TEAMING';
+      lobbyEl.style.display = isLobby ? 'block' : 'none';
+      if (isLobby) {
+        const maxSlots = serverArena.maxSlots || 10;
+        const teamSize = serverArena.teamSize || 5;
+        const museJoined = serverArena.pilots.filter((p) => p.isExternal).length;
+        document.getElementById('lobbyHeader').textContent = `🕒 ロビー待機中 — Muse集合待ち (${museJoined}/${maxSlots}名)`;
+        document.getElementById('lobbyTimerText').textContent = `自動補充まで 残り ${Math.max(0, Math.ceil(serverArena.phaseTimer))}秒`;
+        const renderSlots = (team) => {
+          const list = serverArena.pilots.filter((p) => p.team === team);
+          let html = '';
+          for (let i = 0; i < teamSize; i++) {
+            const p = list[i];
+            if (p) {
+              html += `<div style="padding:3px 6px;border-radius:4px;background:rgba(250,204,21,0.16);border:1px solid rgba(250,204,21,0.45);color:#fef08a;font-weight:800;">★ ${escapeHtml(p.name)} [${escapeHtml(p.roleLabel || '突撃')}]</div>`;
+            } else {
+              html += `<div style="padding:3px 6px;border-radius:4px;background:rgba(255,255,255,0.04);border:1px dashed rgba(148,163,184,0.3);color:#94a3b8;">⏳ 募集中...（時間切れでAUTO参加）</div>`;
+            }
+          }
+          return html;
+        };
+        document.getElementById('lobbyBlueSlots').innerHTML = renderSlots('ally');
+        document.getElementById('lobbyRedSlots').innerHTML = renderSlots('enemy');
+      }
+    }
+
     if (followIndex >= serverArena.pilots.length) followIndex = 0;
     renderPilotBar(serverArena.pilots);
     const curPilot = serverArena.pilots[followIndex];
     if (curPilot) {
-      el.camTargetLabel.textContent = `🎥 ${curPilot.name} [${curPilot.team === 'ally' ? 'BLUE' : 'RED'} / ${curPilot.chassis}]`;
+      el.camTargetLabel.textContent = `🎥 ${curPilot.name} [${curPilot.team === 'ally' ? 'BLUE' : 'RED'} / ${curPilot.roleLabel || curPilot.chassis}]`;
+    } else {
+      el.camTargetLabel.textContent = '🕒 ロビー待機中（自動補充待ち）';
     }
 
     // Thread tabs

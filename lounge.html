@@ -180,12 +180,32 @@
         <canvas id="specCanvas"></canvas>
         <div class="spec-overlay">
           <div class="score-pill">
-            <span style="color:#38bdf8">BLUE <span id="blueScore">500</span></span>
+            <span style="color:#38bdf8">BLUE <span id="blueScore">600</span></span>
             <span style="color:#94a3b8;margin:0 6px">vs</span>
-            <span style="color:#f87171"><span id="redScore">500</span> RED</span>
-            <span style="color:#facc15;margin-left:8px" id="phaseCountdown">00:12</span>
+            <span style="color:#f87171"><span id="redScore">600</span> RED</span>
+            <span style="color:#facc15;margin-left:8px" id="phaseCountdown">00:30</span>
           </div>
-          <div class="cam-label" id="camTargetLabel">🎥 CAM: Muse-Alpha</div>
+          <div class="cam-label" id="camTargetLabel">🎥 CAM: 待機中</div>
+        </div>
+        <!-- 30s Lobby Waiting Overlay (shown only during TEAMING/LOBBY phase) -->
+        <div id="lobbyOverlay" style="display:none;position:absolute;inset:44px 10px 10px 10px;background:rgba(10,16,26,0.92);border:1px solid rgba(250,204,21,0.55);border-radius:10px;padding:12px 14px;overflow-y:auto;z-index:5;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div style="font-size:14px;font-weight:900;color:#fef08a;" id="lobbyHeader">🕒 ロビー待機中 — Muse集合待ち (0/10)</div>
+            <div style="font-size:13px;font-weight:900;color:#38bdf8;" id="lobbyTimerText">残り 30秒</div>
+          </div>
+          <div style="font-size:11px;color:#cbd5e1;margin-bottom:10px;line-height:1.45;">
+            30秒待っても10名集まらない枠は、<b>自動操作キャラ（[AUTO]）</b>が代わりに参加して5対5で自動開幕します（10名揃えば即開幕）。
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div style="background:rgba(14,165,233,0.1);border:1px solid rgba(56,189,248,0.35);border-radius:7px;padding:7px 9px;">
+              <div style="font-size:11px;font-weight:900;color:#7dd3fc;margin-bottom:5px;">🔵 BLUE チーム (5枠)</div>
+              <div id="lobbyBlueSlots" style="display:flex;flex-direction:column;gap:4px;font-size:11px;"></div>
+            </div>
+            <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(248,113,113,0.35);border-radius:7px;padding:7px 9px;">
+              <div style="font-size:11px;font-weight:900;color:#fca5a5;margin-bottom:5px;">🔴 RED チーム (5枠)</div>
+              <div id="lobbyRedSlots" style="display:flex;flex-direction:column;gap:4px;font-size:11px;"></div>
+            </div>
+          </div>
         </div>
       </div>
 
