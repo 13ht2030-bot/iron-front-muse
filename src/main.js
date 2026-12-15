@@ -40,6 +40,8 @@ const cam = {
 // Input state (PC + Touch + Gamepad)
 const keys = {};
 const mouse = { x: 0, y: 0, down: false, active: false };
+const aimWorld = { x: 0, y: 0, valid: false };
+let currentAimInfo = null;
 const touchInput = { throttle: 0, turn: 0, aimX: 0, aimY: 0, aimActive: false, fireBtn: false, boost: false };
 const padState = {
   connected: false,
@@ -90,6 +92,7 @@ const el = {
   routCount: document.getElementById('routCount'),
   envStatus: document.getElementById('envStatus'),
   playerStatusText: document.getElementById('playerStatusText'),
+  rangeStatusText: document.getElementById('rangeStatusText'),
   boostStatusText: document.getElementById('boostStatusText'),
   playerHpBar: document.getElementById('playerHpBar'),
   playerXpBar: document.getElementById('playerXpBar'),
@@ -98,6 +101,11 @@ const el = {
   touchControls: document.getElementById('touchControls'),
   touchToggleBtn: document.getElementById('touchToggleBtn'),
   muteToggleBtn: document.getElementById('muteToggleBtn'),
+  controlsPanel: document.getElementById('controlsPanel'),
+  controlsToggleBtn: document.getElementById('controlsToggleBtn'),
+  roofPrompt: document.getElementById('roofPrompt'),
+  deathOverlay: document.getElementById('deathOverlay'),
+  deathOverlaySub: document.getElementById('deathOverlaySub'),
   padBadge: document.getElementById('padBadge'),
   el_unused: null,
 };
@@ -131,6 +139,14 @@ function setTouchMode(on) {
   el.touchToggleBtn.classList.toggle('on', mobileMode);
 }
 el.touchToggleBtn.addEventListener('click', () => setTouchMode(!mobileMode));
+
+function toggleControlsPanel() {
+  if (!el.controlsPanel) return;
+  const collapsed = el.controlsPanel.classList.toggle('collapsed');
+  el.controlsToggleBtn?.classList.toggle('on', !collapsed);
+}
+el.controlsToggleBtn?.addEventListener('click', toggleControlsPanel);
+
 el.muteToggleBtn.addEventListener('click', () => {
   sound.unlock();
   const muted = sound.toggleMute();
@@ -142,6 +158,7 @@ el.muteToggleBtn.addEventListener('click', () => {
 let roofPressedOnce = false;
 window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyE' && !keys.KeyE) roofPressedOnce = true;
+  if ((e.code === 'KeyH' || e.key === 'h' || e.key === 'H') && !e.repeat) toggleControlsPanel();
   keys[e.code] = true;
   if (e.code === 'KeyV') {
     liveSliceMode = !liveSliceMode;
@@ -155,9 +172,27 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => { keys[e.code] = false; });
 
-// Mouse
-canvas.addEventListener('mousemove', (e) => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.active = true; });
-canvas.addEventListener('mousedown', (e) => { if (e.button === 0) { sound.unlock(); mouse.down = true; } });
+// Mouse (Item 5 & 13: ignore while paused; store aim in world coordinates so A/D turning never wobbles aim!)
+canvas.addEventListener('mousemove', (e) => {
+  if (paused || !sim) return;
+  mouse.x = e.clientX;
+  mouse.y = e.clientY;
+  mouse.active = true;
+  const wpos = screenToWorldTPS(e.clientX, e.clientY);
+  aimWorld.x = wpos.wx;
+  aimWorld.y = wpos.wy;
+  aimWorld.valid = true;
+});
+const safeUnlock = () => { try { sound.unlock(); } catch (_) { /* audio optional */ } };
+const isGameSurface = (t) => t === canvas || t === labelCanvas || t === document.body || t === document.documentElement || t?.id === 'hud';
+const onFireDown = (e) => {
+  if (e.button !== 0 || paused || !isGameSurface(e.target)) return;
+  mouse.down = true;
+  safeUnlock();
+};
+window.addEventListener('pointerdown', onFireDown);
+window.addEventListener('mousedown', onFireDown);
+window.addEventListener('pointerup', () => { mouse.down = false; });
 window.addEventListener('mouseup', () => { mouse.down = false; });
 
 // Touch dual sticks + fire/boost/roof buttons
@@ -563,6 +598,11 @@ function addSynChip(label) {
 function startSortie() {
   sound.unlock();
   el.briefingModal.classList.add('hidden');
+  // Item 5: Deploy click must not leave a stale left-side aim point
+  mouse.active = false;
+  mouse.down = false;
+  aimWorld.valid = false;
+  if (sim) sim.player.turretAngle = sim.player.hullAngle;
   paused = false;
   const msg = op.gameMode === 'CTF'
     ? `🚩 フラッグ戦開始！敵陣の赤い旗を3本持ち帰れ！（Eキーでビル屋上へ展開可）`
@@ -581,9 +621,35 @@ function screenToWorldTPS(sx, sy) {
   return renderer3d.screenToWorld(sx, sy, planeY);
 }
 
+function computeAimInfo() {
+  const p = sim.player;
+  if (!p.alive) return null;
+  const maxRange = typeof sim.getPlayerRange === 'function' ? Math.round(sim.getPlayerRange()) : 640;
+  let ax, ay;
+  if (mouse.active && aimWorld.valid) { ax = aimWorld.x; ay = aimWorld.y; }
+  else { ax = p.x + Math.cos(p.turretAngle) * 340; ay = p.y + Math.sin(p.turretAngle) * 340; }
+  let dist = Math.hypot(ax - p.x, ay - p.y);
+  // Snap to an enemy near the aim line so "aiming at an out-of-range enemy" is detected
+  const ang = p.turretAngle;
+  let best = null;
+  for (const u of sim.units) {
+    if (u.dead || u.faction !== 'enemy') continue;
+    const dx = u.x - p.x, dy = u.y - p.y;
+    const d = Math.hypot(dx, dy);
+    let da = Math.atan2(dy, dx) - ang;
+    while (da > Math.PI) da -= Math.PI * 2;
+    while (da < -Math.PI) da += Math.PI * 2;
+    const lateral = Math.abs(Math.sin(da) * d);
+    if (Math.abs(da) < Math.PI / 2 && lateral < 40 && (!best || d < best.d)) best = { u, d };
+  }
+  if (best && Math.abs(best.d - dist) < 260) { ax = best.u.x; ay = best.u.y; dist = best.d; }
+  return { x: ax, y: ay, dist, maxRange, outOfRange: dist > maxRange, target: best ? best.u : null };
+}
+
 function render() {
   if (!sim || !op) return;
-  renderer3d.renderFrame(op, sim, cam, { isSpectator: false, paused });
+  currentAimInfo = (!paused && sim.player.alive) ? computeAimInfo() : null;
+  renderer3d.renderFrame(op, sim, cam, { isSpectator: false, paused, aimInfo: currentAimInfo });
   renderMinimap();
 }
 
@@ -730,7 +796,38 @@ function updateHUD() {
     el.playerHpBar.style.width = '0%';
   }
   el.playerXpBar.style.width = `${Math.min(100, (p.xp / p.nextXp) * 100)}%`;
-  el.boostStatusText.textContent = p.boostCd <= 0 ? 'BOOST READY' : `BOOST ${p.boostCd.toFixed(1)}s`;
+  el.boostStatusText.textContent = p.boostCd <= 0 ? 'BOOST READY [Space]' : `BOOST ${p.boostCd.toFixed(1)}s`;
+
+  // Item 2: numeric range readout
+  if (el.rangeStatusText) {
+    const rng = Math.round(sim.getPlayerRange());
+    const out = currentAimInfo && currentAimInfo.outOfRange;
+    el.rangeStatusText.textContent = out ? `射程外！ 射程 ${rng}m` : `射程 ${rng}m`;
+    el.rangeStatusText.style.color = out ? '#f87171' : '#7dd3fc';
+  }
+
+  // Item 6: rooftop proximity prompt
+  if (el.roofPrompt) {
+    const nearB = !paused && p.alive ? sim.getNearbyRoofBuilding() : null;
+    if (p.alive && p.roofBuilding && !paused) {
+      el.roofPrompt.textContent = '🏢 屋上展開中（射程+35%・火力+25%） — [E] で降下';
+      el.roofPrompt.classList.remove('hidden');
+    } else if (nearB) {
+      el.roofPrompt.textContent = '🏢 [E] キーでビル屋上へ展開！（射程+35%・火力+25%）';
+      el.roofPrompt.classList.remove('hidden');
+    } else {
+      el.roofPrompt.classList.add('hidden');
+    }
+  }
+
+  // Item 4: clear death notification
+  if (el.deathOverlay) {
+    const dead = !p.alive && !paused;
+    el.deathOverlay.classList.toggle('hidden', !dead);
+    if (dead) {
+      el.deathOverlaySub.textContent = `撃破者: ${p.lastKiller || '敵Muse'} ／ リスポーンまで ${Math.max(0, p.respawnTimer).toFixed(1)} 秒...`;
+    }
+  }
 }
 
 // === Main Loop ===
@@ -770,9 +867,9 @@ function loop(ts) {
       padState.aimAngle = turretAngle;
     } else if (touchInput.aimActive) {
       turretAngle = Math.atan2(touchInput.aimY, touchInput.aimX) - rot;
-    } else if (mouse.active) {
-      const wpos = screenToWorldTPS(mouse.x, mouse.y);
-      turretAngle = Math.atan2(wpos.wy - sim.player.y, wpos.wx - sim.player.x);
+    } else if (mouse.active && aimWorld.valid) {
+      // Item 13: aim point held in world space (no re-raycast while hull/camera turns)
+      turretAngle = Math.atan2(aimWorld.y - sim.player.y, aimWorld.x - sim.player.x);
     } else {
       turretAngle = sim.player.hullAngle;
     }
@@ -780,6 +877,8 @@ function loop(ts) {
     const doRoof = roofPressedOnce;
     roofPressedOnce = false;
 
+    const prevX = sim.player.x;
+    const prevY = sim.player.y;
     sim.step(dt, {
       throttle,
       turn,
@@ -788,6 +887,11 @@ function loop(ts) {
       boost: keys.Space || touchInput.boost || (gp ? gp.boost : false),
       toggleRoof: doRoof,
     });
+    // Carry the aim point along with the tank so driving doesn't drag the turret around
+    if (aimWorld.valid && sim.player.alive) {
+      aimWorld.x += sim.player.x - prevX;
+      aimWorld.y += sim.player.y - prevY;
+    }
 
     const followRate = 1 - Math.exp(-7.5 * dt);
     cam.x += (sim.player.x - cam.x) * followRate;

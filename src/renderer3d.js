@@ -50,7 +50,7 @@ export class Renderer3D {
       antialias: true,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.0));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -58,17 +58,17 @@ export class Renderer3D {
     this.renderer.toneMappingExposure = 1.12;
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(56, 16 / 9, 4, 3400);
+    this.camera = new THREE.PerspectiveCamera(56, 16 / 9, 4, 2800);
 
     this.templates = new Map();
     this.worldGroup = new THREE.Group();
     this.scene.add(this.worldGroup);
 
     // Dynamic object pools / maps
-    this.buildingMeshes = new Map(); // b.id -> mesh
-    this.rampMeshes = new Map();     // b.id -> ring mesh
-    this.obstacleMeshes = new Map(); // o.id -> mesh
-    this.unitMeshes = new Map();     // u.id -> { group, turret, ring }
+    this.buildingMeshes = new Map();
+    this.rampMeshes = new Map();
+    this.obstacleMeshes = new Map();
+    this.unitMeshes = new Map();
     this.playerMesh = null;
     this.playerTurret = null;
     this.playerFlagRing = null;
@@ -77,11 +77,26 @@ export class Renderer3D {
     this.cloudGroup = new THREE.Group();
     this.scene.add(this.cloudGroup);
 
-    // Pooled bullets & explosions (fast, zero GC!)
+    // 3D Player Weapon Range Ring (shows exact firing reach on ground/rooftop!)
+    this.playerRangeRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.985, 1.0, 64),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.42 })
+    );
+    this.playerRangeRing.rotation.x = -Math.PI / 2;
+    this.playerRangeRing.visible = false;
+    this.scene.add(this.playerRangeRing);
+
+    // Pooled daylight-visible 3D Tracers & Explosions (shared materials = faster FPS!)
     this.bulletGroup = new THREE.Group();
     this.scene.add(this.bulletGroup);
     this.bulletPool = [];
-    this.bulletGeo = new THREE.BoxGeometry(3.2, 3.2, 14);
+    this.bulletGeo = new THREE.BoxGeometry(5.0, 5.0, 30);
+    this.bulletMats = {
+      player: new THREE.MeshBasicMaterial({ color: 0xfff176 }),
+      roof: new THREE.MeshBasicMaterial({ color: 0x38bdf8 }),
+      ally: new THREE.MeshBasicMaterial({ color: 0x60a5fa }),
+      enemy: new THREE.MeshBasicMaterial({ color: 0xff3b3b }),
+    };
 
     this.fxGroup = new THREE.Group();
     this.scene.add(this.fxGroup);
@@ -106,21 +121,21 @@ export class Renderer3D {
     this.scene.add(this.flagMeshes.ally.group);
     this.scene.add(this.flagMeshes.enemy.group);
 
-    // Lighting
+    // Lighting (512x512 tight shadow map for stable 60fps!)
     this.hemiLight = new THREE.HemisphereLight(0x93d8ff, 0x4b5563, 0.95);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(0xfff6e0, 1.85);
     this.sunLight.castShadow = true;
-    this.sunLight.shadow.mapSize.set(1024, 1024);
-    const d = 620;
+    this.sunLight.shadow.mapSize.set(512, 512);
+    const d = 460;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.camera.near = 100;
-    this.sunLight.shadow.camera.far = 1800;
-    this.sunLight.shadow.bias = -0.0008;
+    this.sunLight.shadow.camera.far = 1500;
+    this.sunLight.shadow.bias = -0.001;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -390,16 +405,41 @@ export class Renderer3D {
     const key = getVehicleModelKey(role, faction, isExternal);
     const group = this._cloneModel(key);
     const turret = group.getObjectByName('Turret') || null;
+
+    // High-contrast team halo ring for distant visibility (Item 12)
+    const teamHalo = new THREE.Mesh(
+      new THREE.RingGeometry(19, 25, 20),
+      new THREE.MeshBasicMaterial({
+        color: faction === 'enemy' ? 0xff3b3b : 0x38bdf8,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: faction === 'enemy' ? 0.9 : 0.65,
+      })
+    );
+    teamHalo.rotation.x = -Math.PI / 2;
+    teamHalo.position.y = 1.6;
+    group.add(teamHalo);
+
+    // Flag Carrier golden ring + tall beacon pillar (Item 9)
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(26, 34, 24),
-      new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+      new THREE.RingGeometry(27, 36, 24),
+      new THREE.MeshBasicMaterial({ color: 0xfacc15, side: THREE.DoubleSide, transparent: true, opacity: 0.92 })
     );
     ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 2.0;
+    ring.position.y = 2.2;
     ring.visible = false;
     group.add(ring);
+
+    const beacon = new THREE.Mesh(
+      new THREE.CylinderGeometry(2.5, 6.5, 155, 8, 1, true),
+      new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.34, side: THREE.DoubleSide, depthWrite: false })
+    );
+    beacon.position.y = 78;
+    beacon.visible = false;
+    group.add(beacon);
+
     this.worldGroup.add(group);
-    const entry = { group, turret, ring };
+    const entry = { group, turret, ring, beacon, faction };
     this.unitMeshes.set(id, entry);
     return entry;
   }
@@ -436,7 +476,28 @@ export class Renderer3D {
       syncedPilots = null,
       syncedFlags = null,
       paused = false,
+      aimInfo = null,
     } = opts;
+
+    // Position True 3D Behind-the-Tank TPS Chase Camera FIRST so proximity culling is exact
+    const camElevY = (!isSpectator && sim.player.roofBuilding) ? getRoofTopY(sim.player.roofBuilding) : 0;
+    const camDist = camElevY > 20 ? 150 : 128;
+    const camHeight = camElevY + (camElevY > 20 ? 84 : 66);
+    const shakeX = sim.screenShake > 0 ? (Math.random() - 0.5) * sim.screenShake * 0.7 : 0;
+    const shakeY = sim.screenShake > 0 ? (Math.random() - 0.5) * sim.screenShake * 0.5 : 0;
+
+    const cos = Math.cos(cam.angle);
+    const sin = Math.sin(cam.angle);
+    this.camera.position.set(
+      cam.x - cos * camDist + shakeX,
+      camHeight + shakeY,
+      cam.y - sin * camDist
+    );
+    this.camera.lookAt(
+      cam.x + cos * 140,
+      camElevY + 14,
+      cam.y + sin * 140
+    );
 
     // Update ground texture if new craters/rubble were stamped
     if (this.groundTex && op.rubbleZones.length !== this.lastRubbleCount) {
@@ -493,9 +554,18 @@ export class Renderer3D {
         const uy = u.roofBuilding ? getRoofTopY(u.roofBuilding) : 0;
         entry.group.position.set(u.x, uy, u.y);
         entry.group.rotation.y = -u.angle;
-        entry.group.visible = true;
+
+        // Item 16: Hide allied units too close to camera so they never block view!
+        const camToUnit = Math.hypot(
+          u.x - this.camera.position.x,
+          (uy + 14) - this.camera.position.y,
+          u.y - this.camera.position.z
+        );
+        entry.group.visible = !(u.faction === 'ally' && camToUnit < 92);
+
         const isCarrier = op.gameMode === 'CTF' && (sim.flags.ally.carrier === u || sim.flags.enemy.carrier === u);
         entry.ring.visible = isCarrier;
+        entry.beacon.visible = isCarrier;
         if (isCarrier) {
           const ps = 1 + 0.15 * Math.sin(sim.time * 8);
           entry.ring.scale.set(ps, ps, 1);
@@ -516,6 +586,7 @@ export class Renderer3D {
         const srcF = syncedFlags || sim.flags;
         const isCarrier = op.gameMode === 'CTF' && (srcF?.ally?.carrierId === sp.id || srcF?.enemy?.carrierId === sp.id);
         entry.ring.visible = isCarrier;
+        entry.beacon.visible = isCarrier;
       }
     }
 
@@ -527,7 +598,7 @@ export class Renderer3D {
       }
     }
 
-    // Sync Player Hero Tank (with independent 360° Turret!)
+    // Sync Player Hero Tank + 3D Range Ring (Item 2)
     if (!isSpectator) {
       this._ensurePlayerMesh();
       const pl = sim.player;
@@ -545,7 +616,19 @@ export class Renderer3D {
           const ps = 1 + 0.15 * Math.sin(sim.time * 8);
           this.playerFlagRing.scale.set(ps, ps, 1);
         }
+
+        // Player Weapon Range Ring on ground
+        const rng = typeof sim.getPlayerRange === 'function' ? sim.getPlayerRange() : 640;
+        this.playerRangeRing.visible = true;
+        this.playerRangeRing.position.set(pl.x, 2.0, pl.y);
+        this.playerRangeRing.scale.set(rng, rng, 1);
+        this.playerRangeRing.material.color.setHex(aimInfo && aimInfo.outOfRange ? 0xef4444 : 0x38bdf8);
+        this.playerRangeRing.material.opacity = aimInfo && aimInfo.outOfRange ? 0.58 : 0.36;
+      } else {
+        this.playerRangeRing.visible = false;
       }
+    } else {
+      this.playerRangeRing.visible = false;
     }
 
     // Sync 3D CTF Flags (non-obstructive when carried by player!)
@@ -561,7 +644,6 @@ export class Renderer3D {
       fm.group.visible = true;
       const carriedByPlayer = !isSpectator && f.state === 'CARRIED' && f.carrier === sim.player;
       if (carriedByPlayer) {
-        // Compact right-rear pennant mounted on tank hull — zero reticle obstruction!
         const ang = sim.player.hullAngle;
         const fx = sim.player.x - Math.cos(ang) * 14 - Math.sin(ang) * 13;
         const fy = sim.player.y - Math.sin(ang) * 14 + Math.cos(ang) * 13;
@@ -578,12 +660,12 @@ export class Renderer3D {
       fm.cloth.rotation.y = Math.sin(sim.time * 7 + (side === 'ally' ? 0 : 2)) * 0.25;
     }
 
-    // Sync 3D Bullets (pooled)
+    // Sync 3D Bullets (pooled with shared daylight-visible tracer materials — Items 3 & 15)
     for (let i = 0; i < sim.bullets.length; i++) {
       const b = sim.bullets[i];
       let bm = this.bulletPool[i];
       if (!bm) {
-        bm = new THREE.Mesh(this.bulletGeo, new THREE.MeshBasicMaterial({ color: 0xfde047 }));
+        bm = new THREE.Mesh(this.bulletGeo, this.bulletMats.player);
         this.bulletGroup.add(bm);
         this.bulletPool.push(bm);
       }
@@ -591,14 +673,16 @@ export class Renderer3D {
       const bz = b.fromRoof ? 86 : 14;
       bm.position.set(b.x, bz, b.y);
       bm.rotation.y = -Math.atan2(b.vy, b.vx) + Math.PI / 2;
-      bm.material.color.set(b.color || '#fde047');
+      if (b.fromPlayer) bm.material = b.fromRoof ? this.bulletMats.roof : this.bulletMats.player;
+      else if (b.faction === 'ally') bm.material = this.bulletMats.ally;
+      else bm.material = this.bulletMats.enemy;
     }
     for (let i = sim.bullets.length; i < this.bulletPool.length; i++) {
       this.bulletPool[i].visible = false;
     }
 
     // Sync 3D Explosions & Smoke (pooled)
-    const maxFx = Math.min(sim.particles.length, 60);
+    const maxFx = Math.min(sim.particles.length, 48);
     for (let i = 0; i < maxFx; i++) {
       const pt = sim.particles[i];
       let fm = this.fxPool[i];
@@ -626,37 +710,24 @@ export class Renderer3D {
     this._updateLines(this.radioLineGeo, sim.radioLinks, 16);
     this._updateLines(this.supplyLineGeo, sim.supplyLinks, 14);
 
-    // Position True 3D Behind-the-Tank TPS Chase Camera
-    const camElevY = (!isSpectator && sim.player.roofBuilding) ? getRoofTopY(sim.player.roofBuilding) : 0;
-    const camDist = camElevY > 20 ? 150 : 128;
-    const camHeight = camElevY + (camElevY > 20 ? 84 : 66);
-    const shakeX = sim.screenShake > 0 ? (Math.random() - 0.5) * sim.screenShake * 0.7 : 0;
-    const shakeY = sim.screenShake > 0 ? (Math.random() - 0.5) * sim.screenShake * 0.5 : 0;
-
-    const cos = Math.cos(cam.angle);
-    const sin = Math.sin(cam.angle);
-    this.camera.position.set(
-      cam.x - cos * camDist + shakeX,
-      camHeight + shakeY,
-      cam.y - sin * camDist
-    );
-    this.camera.lookAt(
-      cam.x + cos * 140,
-      camElevY + 14,
-      cam.y + sin * 140
-    );
-
-    // Move shadow-casting Sun to track battlefield focus
-    this.sunLight.position.set(cam.x + 320, 520, cam.y + 240);
-    this.sunLight.target.position.set(cam.x, 0, cam.y);
-    this.sunLight.target.updateMatrixWorld();
+    // Move shadow-casting Sun to track battlefield focus (update shadow map every 3 frames for stable FPS — Item 15)
+    this.frameCount = (this.frameCount || 0) + 1;
+    if (this.frameCount === 1) {
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.shadowMap.needsUpdate = true;
+    } else if (this.frameCount % 3 === 0) {
+      this.sunLight.position.set(cam.x + 280, 480, cam.y + 220);
+      this.sunLight.target.position.set(cam.x, 0, cam.y);
+      this.sunLight.target.updateMatrixWorld();
+      this.renderer.shadowMap.needsUpdate = true;
+    }
 
     // Render 3D WebGL Scene!
     this.renderer.render(this.scene, this.camera);
 
-    // Render Crisp 2D Projected Nameplates, Role Tags, Rooftop Prompts & Reticle!
+    // Render Crisp 2D Projected Nameplates, Damage Numbers, Hit Marker, Directional Damage & Reticle!
     if (this.lctx) {
-      this._renderLabels(op, sim, isSpectator, syncedPilots, syncedFlags, paused);
+      this._renderLabels(op, sim, cam, isSpectator, syncedPilots, syncedFlags, paused, aimInfo);
     }
   }
 
@@ -679,54 +750,55 @@ export class Renderer3D {
     geo.setDrawRange(0, links.length * 2);
   }
 
-  _renderLabels(op, sim, isSpectator, syncedPilots, syncedFlags, paused) {
+  _renderLabels(op, sim, cam, isSpectator, syncedPilots, syncedFlags, paused, aimInfo) {
     const ctx = this.lctx;
     const W = this.labelCanvas.width;
     const H = this.labelCanvas.height;
     ctx.clearRect(0, 0, W, H);
 
-    // Rooftop Access Prompts on nearby intact tall buildings
+    // Rooftop Access Prompts on nearby intact tall buildings (Item 6)
     if (!isSpectator && sim.player.alive && !sim.player.roofBuilding) {
       for (const b of op.buildings) {
         if (b.destroyed || !b.hasRooftop) continue;
         const d = Math.hypot(b.rampX - sim.player.x, b.rampY - sim.player.y);
         if (d > 260) continue;
-        const sp = this.projectToScreen(b.rampX, b.rampY, 16);
+        const sp = this.projectToScreen(b.rampX, b.rampY, 18);
         if (!sp) continue;
+        const inRange = d <= 128;
         ctx.font = 'bold 11px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillStyle = 'rgba(8, 28, 48, 0.85)';
-        ctx.fillRect(sp.sx - 38, sp.sy - 14, 76, 18);
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(sp.sx - 38, sp.sy - 14, 76, 18);
-        ctx.fillStyle = '#bae6fd';
-        ctx.fillText('▲ 屋上 [E]', sp.sx, sp.sy - 1);
+        ctx.fillStyle = inRange ? 'rgba(14, 165, 233, 0.92)' : 'rgba(8, 28, 48, 0.85)';
+        ctx.fillRect(sp.sx - 46, sp.sy - 15, 92, 19);
+        ctx.strokeStyle = inRange ? '#fef08a' : '#38bdf8';
+        ctx.lineWidth = inRange ? 2 : 1;
+        ctx.strokeRect(sp.sx - 46, sp.sy - 15, 92, 19);
+        ctx.fillStyle = inRange ? '#ffffff' : '#bae6fd';
+        ctx.fillText(inRange ? '▲ [E] 屋上へ！' : `▲ 屋上 ${Math.round(d)}m`, sp.sx, sp.sy - 2);
       }
     }
 
-    // Muse Nameplates + Role Icons + HP Bars (5v5)
+    // Muse Nameplates + Role Icons + HP Bars (raised cleanly above turret — Item 12)
     const drawPlate = (wx, wy, wz, name, roleIcon, faction, hp, maxHp, isCarrier, statusTxt, statusCol, isExternal = false) => {
       const sp = this.projectToScreen(wx, wy, wz);
-      if (!sp || sp.depth > 1350 || sp.sx < -80 || sp.sx > W + 80 || sp.sy < 20 || sp.sy > H - 20) return;
+      if (!sp || sp.depth > 1450 || sp.sx < -80 || sp.sx > W + 80 || sp.sy < 20 || sp.sy > H - 20) return;
       const label = `${isExternal ? '★ ' : ''}${roleIcon || ''}${name}`;
       ctx.font = 'bold 11px sans-serif';
       ctx.textAlign = 'center';
-      const tw = Math.max(70, label.length * 7.4 + 14);
-      const ny = sp.sy - 16;
+      const tw = Math.max(72, label.length * 7.4 + 14);
+      const ny = sp.sy - 22;
 
-      ctx.fillStyle = faction === 'ally' ? 'rgba(8, 30, 56, 0.86)' : 'rgba(56, 12, 16, 0.86)';
+      ctx.fillStyle = faction === 'ally' ? 'rgba(8, 30, 56, 0.86)' : 'rgba(72, 12, 16, 0.9)';
       ctx.fillRect(sp.sx - tw / 2, ny - 13, tw, 16);
-      ctx.strokeStyle = isCarrier || isExternal ? '#facc15' : (faction === 'ally' ? '#38bdf8' : '#f87171');
-      ctx.lineWidth = isCarrier || isExternal ? 1.8 : 1;
+      ctx.strokeStyle = isCarrier || isExternal ? '#facc15' : (faction === 'ally' ? '#38bdf8' : '#ff4d4d');
+      ctx.lineWidth = isCarrier || isExternal ? 2 : 1.4;
       ctx.strokeRect(sp.sx - tw / 2, ny - 13, tw, 16);
       ctx.fillStyle = isCarrier || isExternal ? '#fef08a' : (faction === 'ally' ? '#bae6fd' : '#fecaca');
       ctx.fillText(label, sp.sx, ny - 1);
 
-      const bw = Math.max(36, tw * 0.72);
-      ctx.fillStyle = 'rgba(0,0,0,0.75)';
+      const bw = Math.max(38, tw * 0.75);
+      ctx.fillStyle = 'rgba(0,0,0,0.78)';
       ctx.fillRect(sp.sx - bw / 2, ny + 5, bw, 4);
-      ctx.fillStyle = faction === 'ally' ? '#38bdf8' : '#f87171';
+      ctx.fillStyle = faction === 'ally' ? '#38bdf8' : '#ef4444';
       ctx.fillRect(sp.sx - bw / 2, ny + 5, bw * Math.max(0, hp / Math.max(1, maxHp)), 4);
 
       if (statusTxt) {
@@ -739,10 +811,13 @@ export class Renderer3D {
     if (!isSpectator) {
       for (const u of sim.units) {
         if (u.dead) continue;
-        const uy = (u.roofBuilding ? getRoofTopY(u.roofBuilding) : 0) + 28;
+        // Skip hidden close-by allied unit plates too
+        const entry = this.unitMeshes.get(`u_${u.id}`);
+        if (entry && !entry.group.visible) continue;
+        const uy = (u.roofBuilding ? getRoofTopY(u.roofBuilding) : 0) + 46;
         const isCarrier = op.gameMode === 'CTF' && (sim.flags.ally.carrier === u || sim.flags.enemy.carrier === u);
         let st = '', col = '#facc15';
-        if (isCarrier) { st = '🚩 FLAG CARRIER'; col = '#fde047'; }
+        if (isCarrier) { st = '🚩 旗運搬中!!'; col = '#fde047'; }
         else if (u.state === 'ROUT') { st = '! 潰走 (ROUT)'; col = '#facc15'; }
         else if (u.alt > 20) { st = '▲ 高所狙撃'; col = '#7dd3fc'; }
         else if (u.supply < 25 && u.role !== 'SUPPLY') { st = '弾切れ'; col = '#fb923c'; }
@@ -754,43 +829,161 @@ export class Renderer3D {
       for (const sp of syncedPilots.values()) {
         if (sp.hp <= 0) continue;
         const isCarrier = op.gameMode === 'CTF' && (srcF?.ally?.carrierId === sp.id || srcF?.enemy?.carrierId === sp.id);
-        drawPlate(sp.x, sp.y, 28, `${sp.name} [${sp.roleLabel || '突撃'}]`, '', sp.team, sp.hp, sp.maxHp, isCarrier, isCarrier ? '🚩 FLAG' : '', '#fde047', !!sp.isExternal);
+        drawPlate(sp.x, sp.y, 46, `${sp.name} [${sp.roleLabel || '突撃'}]`, '', sp.team, sp.hp, sp.maxHp, isCarrier, isCarrier ? '🚩 FLAG' : '', '#fde047', !!sp.isExternal);
       }
     }
 
-    // 3D Projected Flag Tags (only for world flags not carried by player)
+    // 3D Projected Flag Tags
     if (op.gameMode === 'CTF') {
       const srcF = syncedFlags || sim.flags;
       for (const side of ['ally', 'enemy']) {
         const f = srcF?.[side];
         if (!f) continue;
         if (!isSpectator && f.state === 'CARRIED' && f.carrier === sim.player) continue;
-        const sp = this.projectToScreen(f.x, f.y, (f.state === 'CARRIED' ? 84 : 66));
+        const sp = this.projectToScreen(f.x, f.y, (f.state === 'CARRIED' ? 105 : 68));
         if (!sp || sp.depth < 70) continue;
-        ctx.font = 'bold 11px sans-serif';
+        ctx.font = 'bold 12px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillStyle = side === 'ally' ? '#38bdf8' : '#f87171';
+        ctx.fillStyle = 'rgba(0,0,0,0.7)';
+        ctx.fillRect(sp.sx - 46, sp.sy - 13, 92, 17);
+        ctx.fillStyle = side === 'ally' ? '#38bdf8' : '#ff6b6b';
         ctx.fillText(side === 'ally' ? '🚩 BLUE FLAG' : '🚩 RED FLAG', sp.sx, sp.sy);
       }
     }
 
-    // Crisp 3D Aiming Reticle for Player
+    // Item 3: High-contrast daylight tracer streaks so bullet trajectories pop in bright sunlight
+    if (sim.bullets && sim.bullets.length > 0) {
+      ctx.lineCap = 'round';
+      for (let i = 0; i < sim.bullets.length; i++) {
+        const b = sim.bullets[i];
+        const bz = b.fromRoof ? 86 : 14;
+        const p1 = this.projectToScreen(b.x, b.y, bz);
+        const p0 = this.projectToScreen(b.x - b.vx * 0.055, b.y - b.vy * 0.055, bz);
+        if (!p1 || !p0) continue;
+        // Dark outline for daylight contrast
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.72)';
+        ctx.lineWidth = b.fromPlayer ? 6.0 : 4.2;
+        ctx.beginPath();
+        ctx.moveTo(p0.sx, p0.sy);
+        ctx.lineTo(p1.sx, p1.sy);
+        ctx.stroke();
+        // Vivid glowing tracer core
+        ctx.strokeStyle = b.fromPlayer ? (b.fromRoof ? '#38bdf8' : '#fef08a') : (b.faction === 'ally' ? '#60a5fa' : '#ff4d4d');
+        ctx.lineWidth = b.fromPlayer ? 3.2 : 2.2;
+        ctx.beginPath();
+        ctx.moveTo(p0.sx, p0.sy);
+        ctx.lineTo(p1.sx, p1.sy);
+        ctx.stroke();
+      }
+    }
+
+    // Item 3: Floating Damage Numbers
+    if (!isSpectator && sim.damageNumbers && sim.damageNumbers.length > 0) {
+      ctx.textAlign = 'center';
+      for (const dn of sim.damageNumbers) {
+        const alpha = Math.max(0, Math.min(1, dn.life / dn.maxLife));
+        const sp = this.projectToScreen(dn.x, dn.y, (dn.z || 32) + (1 - alpha) * 26);
+        if (!sp) continue;
+        const big = dn.isKill ?? dn.crit;
+        const text = dn.text ?? `-${dn.val}`;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.font = big ? '900 20px sans-serif' : '900 15px sans-serif';
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = 'rgba(0,0,0,0.9)';
+        ctx.strokeText(text, sp.sx, sp.sy);
+        ctx.fillStyle = dn.color || (big ? '#ff6b6b' : '#fef08a');
+        ctx.fillText(text, sp.sx, sp.sy);
+        ctx.restore();
+      }
+    }
+
+    // Item 4: Large Screen-Edge Directional Damage Taken Indicators
+    if (!isSpectator && sim.damageIndicators && sim.damageIndicators.length > 0) {
+      const cx = W * 0.5;
+      const cy = H * 0.5;
+      const rad = Math.min(W, H) * 0.34;
+      let maxAlpha = 0;
+      for (const di of sim.damageIndicators) {
+        const alpha = Math.max(0, Math.min(1, di.life / di.maxLife));
+        if (alpha > maxAlpha) maxAlpha = alpha;
+        // Relative angle from camera forward (cam.angle) -> screen top is -PI/2
+        const rel = di.angle - cam.angle - Math.PI / 2;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(rel);
+        ctx.globalAlpha = alpha * 0.92;
+        // Bold red chevron wedge pointing toward attacker
+        ctx.fillStyle = '#ef4444';
+        ctx.beginPath();
+        ctx.moveTo(rad + 26, 0);
+        ctx.lineTo(rad - 10, -24);
+        ctx.lineTo(rad - 2, 0);
+        ctx.lineTo(rad - 10, 24);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#fecaca';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+      }
+      // Subtle red edge vignette on hit
+      if (maxAlpha > 0.05) {
+        const grad = ctx.createRadialGradient(cx, cy, Math.min(W, H) * 0.25, cx, cy, Math.max(W, H) * 0.65);
+        grad.addColorStop(0, 'rgba(239,68,68,0)');
+        grad.addColorStop(1, `rgba(220,38,38,${(maxAlpha * 0.34).toFixed(3)})`);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, W, H);
+      }
+    }
+
+    // Items 2 & 3: Crisp 3D Aiming Reticle (Red + "射程外" when out of range) + X Hit Marker
     if (!isSpectator && sim.player.alive && !paused) {
-      const aimDist = 340;
-      const ax = sim.player.x + Math.cos(sim.player.turretAngle) * aimDist;
-      const ay = sim.player.y + Math.sin(sim.player.turretAngle) * aimDist;
+      const maxRange = aimInfo ? aimInfo.maxRange : (typeof sim.getPlayerRange === 'function' ? sim.getPlayerRange() : 640);
+      const ax = aimInfo ? aimInfo.x : (sim.player.x + Math.cos(sim.player.turretAngle) * 340);
+      const ay = aimInfo ? aimInfo.y : (sim.player.y + Math.sin(sim.player.turretAngle) * 340);
       const az = (sim.player.roofBuilding ? getRoofTopY(sim.player.roofBuilding) : 0) + 14;
       const ap = this.projectToScreen(ax, ay, az);
       if (ap) {
-        ctx.strokeStyle = 'rgba(250, 204, 21, 0.92)';
-        ctx.lineWidth = 2;
+        const outOfRange = !!(aimInfo && aimInfo.outOfRange);
+        const distM = aimInfo ? Math.round(aimInfo.dist) : 340;
+        ctx.strokeStyle = outOfRange ? '#ef4444' : 'rgba(250, 204, 21, 0.95)';
+        ctx.lineWidth = outOfRange ? 2.6 : 2.1;
         ctx.beginPath();
-        ctx.arc(ap.sx, ap.sy, 13, 0, Math.PI * 2);
-        ctx.moveTo(ap.sx - 20, ap.sy); ctx.lineTo(ap.sx - 8, ap.sy);
-        ctx.moveTo(ap.sx + 8, ap.sy); ctx.lineTo(ap.sx + 20, ap.sy);
-        ctx.moveTo(ap.sx, ap.sy - 20); ctx.lineTo(ap.sx, ap.sy - 8);
-        ctx.moveTo(ap.sx, ap.sy + 8); ctx.lineTo(ap.sx, ap.sy + 20);
+        ctx.arc(ap.sx, ap.sy, 14, 0, Math.PI * 2);
+        ctx.moveTo(ap.sx - 22, ap.sy); ctx.lineTo(ap.sx - 8, ap.sy);
+        ctx.moveTo(ap.sx + 8, ap.sy); ctx.lineTo(ap.sx + 22, ap.sy);
+        ctx.moveTo(ap.sx, ap.sy - 22); ctx.lineTo(ap.sx, ap.sy - 8);
+        ctx.moveTo(ap.sx, ap.sy + 8); ctx.lineTo(ap.sx, ap.sy + 22);
         ctx.stroke();
+
+        // Range readout right under reticle
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        const rText = outOfRange ? `✖ 射程外 (${distM}m / 射程${maxRange}m)` : `${distM}m / 射程${maxRange}m`;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(0,0,0,0.88)';
+        ctx.strokeText(rText, ap.sx, ap.sy + 31);
+        ctx.fillStyle = outOfRange ? '#fca5a5' : '#fef08a';
+        ctx.fillText(rText, ap.sx, ap.sy + 31);
+
+        // Crisp X Hit Marker on hit/kill!
+        if (sim.hitMarkerTimer > 0) {
+          const hmAlpha = Math.min(1, sim.hitMarkerTimer / 0.16);
+          ctx.save();
+          ctx.globalAlpha = hmAlpha;
+          ctx.strokeStyle = sim.hitMarkerKill ? '#ef4444' : '#ffffff';
+          ctx.lineWidth = sim.hitMarkerKill ? 3.5 : 2.6;
+          const s1 = 6;
+          const s2 = sim.hitMarkerKill ? 18 : 14;
+          ctx.beginPath();
+          ctx.moveTo(ap.sx - s2, ap.sy - s2); ctx.lineTo(ap.sx - s1, ap.sy - s1);
+          ctx.moveTo(ap.sx + s2, ap.sy - s2); ctx.lineTo(ap.sx + s1, ap.sy - s1);
+          ctx.moveTo(ap.sx - s2, ap.sy + s2); ctx.lineTo(ap.sx - s1, ap.sy + s1);
+          ctx.moveTo(ap.sx + s2, ap.sy + s2); ctx.lineTo(ap.sx + s1, ap.sy + s1);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     }
   }

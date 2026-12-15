@@ -138,17 +138,17 @@ export const MUSE_ROLES = {
 
 const ALLY_ROSTER = [
   { name: 'Muse-Marshal', role: 'COMMAND',   lane: 0.50 },
-  { name: 'Muse-Logi',    role: 'SUPPLY',    lane: 0.36 },
-  { name: 'Muse-Viper',   role: 'SCOUT',     lane: 0.24 },
-  { name: 'Muse-Hawk',    role: 'OVERWATCH', lane: 0.74 },
+  { name: 'Muse-Logi',    role: 'SUPPLY',    lane: 0.34 },
+  { name: 'Muse-Viper',   role: 'SCOUT',     lane: 0.18 },
+  { name: 'Muse-Hawk',    role: 'OVERWATCH', lane: 0.82 },
 ];
 
 const ENEMY_ROSTER = [
   { name: 'Red-Kaiser',   role: 'COMMAND',   lane: 0.50 },
-  { name: 'Red-Convoy',   role: 'SUPPLY',    lane: 0.64 },
-  { name: 'Red-Shadow',   role: 'SCOUT',     lane: 0.76 },
-  { name: 'Red-Breaker',  role: 'ASSAULT',   lane: 0.42 },
-  { name: 'Red-Eagle',    role: 'OVERWATCH', lane: 0.26 },
+  { name: 'Red-Convoy',   role: 'SUPPLY',    lane: 0.66 },
+  { name: 'Red-Shadow',   role: 'SCOUT',     lane: 0.82 },
+  { name: 'Red-Breaker',  role: 'ASSAULT',   lane: 0.34 },
+  { name: 'Red-Eagle',    role: 'OVERWATCH', lane: 0.18 },
 ];
 
 export class GameSim {
@@ -165,6 +165,10 @@ export class GameSim {
     this.respawnQueue = [];
     this.bullets = [];
     this.particles = [];
+    this.damageNumbers = [];
+    this.damageIndicators = [];
+    this.hitMarkerTimer = 0;
+    this.hitMarkerKill = false;
     this.radioLinks = [];
     this.supplyLinks = [];
     this.nextUnitId = 1;
@@ -181,12 +185,12 @@ export class GameSim {
     this.hitstop = 0;
     this.sandstormPulse = 0;
 
-    // Capture The Flag (CTF) mode state
+    // Capture The Flag (CTF) mode state — forward courtyards (~1040m apart for fast action!)
     this.flagScore = { ally: 0, enemy: 0 };
     this.flagWinTarget = 3;
     this.flags = {
-      ally:  { x: operation.allyHQ.x,  y: operation.allyHQ.y - 78,  homeX: operation.allyHQ.x,  homeY: operation.allyHQ.y - 78,  state: 'HOME', carrier: null, dropTimer: 0 },
-      enemy: { x: operation.enemyHQ.x, y: operation.enemyHQ.y + 78, homeX: operation.enemyHQ.x, homeY: operation.enemyHQ.y + 78, state: 'HOME', carrier: null, dropTimer: 0 },
+      ally:  { x: operation.allyHQ.x,  y: operation.allyHQ.y - 140,  homeX: operation.allyHQ.x,  homeY: operation.allyHQ.y - 140,  state: 'HOME', carrier: null, dropTimer: 0 },
+      enemy: { x: operation.enemyHQ.x, y: operation.enemyHQ.y + 140, homeX: operation.enemyHQ.x, homeY: operation.enemyHQ.y + 140, state: 'HOME', carrier: null, dropTimer: 0 },
     };
 
     this.stats = {
@@ -213,7 +217,7 @@ export class GameSim {
       name: 'YOU (突撃指揮)',
       role: 'ASSAULT',
       x: operation.allyHQ.x,
-      y: operation.allyHQ.y - 120,
+      y: operation.allyHQ.y - 95,
       vx: 0,
       vy: 0,
       alt: 0,
@@ -236,6 +240,7 @@ export class GameSim {
       boostTime: 0,
       alive: true,
       respawnTimer: 0,
+      lastKiller: '',
       level: 1,
       xp: (meta.doctrines.drop_pod || 0) * 40,
       nextXp: 85,
@@ -250,15 +255,32 @@ export class GameSim {
     this._spawnInitialArmies();
   }
 
+  getPlayerRange() {
+    const lifeMult = this.player.alt > 20 ? 1.35 : 1.0;
+    return Math.round(610 * 1.05 * lifeMult);
+  }
+
+  getNearbyRoofBuilding() {
+    if (!this.player.alive || this.player.roofBuilding) return null;
+    let bestB = null, bestD = 128;
+    for (const b of this.op.buildings) {
+      if (b.destroyed || !b.hasRooftop) continue;
+      const d = Math.hypot(this.player.x - b.rampX, this.player.y - b.rampY);
+      if (d < bestD) { bestD = d; bestB = b; }
+    }
+    return bestB;
+  }
+
   _spawnInitialArmies() {
+    // Strictly symmetric mirror deployment for both teams!
     for (const slot of ALLY_ROSTER) {
-      const x = 360 + slot.lane * (WORLD_SIZE - 720);
-      const y = WORLD_SIZE - 360 + (Math.random() - 0.5) * 60;
+      const x = 220 + slot.lane * (WORLD_SIZE - 440);
+      const y = WORLD_SIZE - 260;
       this.spawnMuse(slot.role, 'ally', x, y, slot.name);
     }
     for (const slot of ENEMY_ROSTER) {
-      const x = 360 + slot.lane * (WORLD_SIZE - 720);
-      const y = 360 + (Math.random() - 0.5) * 60;
+      const x = 220 + slot.lane * (WORLD_SIZE - 440);
+      const y = 260;
       this.spawnMuse(slot.role, 'enemy', x, y, slot.name);
     }
   }
@@ -380,6 +402,17 @@ export class GameSim {
 
     this.time += dt;
     this.screenShake = Math.max(0, this.screenShake - dt * 28);
+    this.hitMarkerTimer = Math.max(0, this.hitMarkerTimer - dt);
+    for (let i = this.damageNumbers.length - 1; i >= 0; i--) {
+      const dn = this.damageNumbers[i];
+      dn.life -= dt;
+      dn.z += 28 * dt;
+      if (dn.life <= 0) this.damageNumbers.splice(i, 1);
+    }
+    for (let i = this.damageIndicators.length - 1; i >= 0; i--) {
+      this.damageIndicators[i].life -= dt;
+      if (this.damageIndicators[i].life <= 0) this.damageIndicators.splice(i, 1);
+    }
 
     // Desert dynamic sandstorm gusting intensity
     if (this.op.weather.id === 'SANDSTORM') {
@@ -481,23 +514,21 @@ export class GameSim {
         p.y = b.rampY;
         p.alt = 0;
         p.roofBuilding = null;
-        p.roofCd = 0.6;
+        p.roofCd = 0.5;
         this.cb.onEvent('▼ 屋上から地上へ降下', 'ally', 1);
       } else {
-        let bestB = null, bestD = 92;
-        for (const b of this.op.buildings) {
-          if (b.destroyed || !b.hasRooftop) continue;
-          const d = Math.hypot(p.x - b.rampX, p.y - b.rampY);
-          if (d < bestD) { bestD = d; bestB = b; }
-        }
+        const bestB = this.getNearbyRoofBuilding();
         if (bestB) {
           p.roofBuilding = bestB;
           p.x = bestB.x;
           p.y = bestB.y;
           p.alt = bestB.roofAlt;
-          p.roofCd = 0.6;
+          p.roofCd = 0.5;
           this.cb.onSfx('pop', 540);
-          this.cb.onEvent('▲ ビル屋上へ展開！（高所ボーナス: 射程+35%・火力+25%・遮蔽越し射撃）', 'ally', 1);
+          this.cb.onEvent('▲ ビル屋上へ展開！（射程+35%・火力+25%・遮蔽越し射撃）', 'ally', 2);
+        } else {
+          p.roofCd = 0.4;
+          this.cb.onEvent('ℹ 屋上展開はビル脇の青いリング（▲屋上）の近くで E を押してください', 'ally', 1);
         }
       }
     }
@@ -841,39 +872,46 @@ export class GameSim {
           }
         }
       } else if (u.role === 'OVERWATCH') {
-        // Claim an intact tall rooftop near the midfield!
-        if (u.roofBuilding && !u.roofBuilding.destroyed) {
+        // In CTF: dedicated Flag Defender! Guards own flag & intercepts enemy carrier immediately
+        if (this.op.gameMode === 'CTF' && ownFlag.state !== 'HOME') {
+          if (u.roofBuilding) { u.roofBuilding = null; u.alt = 0; }
+          goalX = ownFlag.x;
+          goalY = ownFlag.y;
+        } else if (u.roofBuilding && !u.roofBuilding.destroyed) {
           goalX = u.roofBuilding.x;
           goalY = u.roofBuilding.y;
           wantHold = true;
         } else {
+          // Pick an intact tall rooftop near OWN flag / defensive half!
+          const defY = isAlly ? WORLD_SIZE * 0.68 : WORLD_SIZE * 0.32;
           let bestB = null, bestScore = 999999;
           for (const b of this.op.buildings) {
             if (b.destroyed || !b.hasRooftop) continue;
-            const dMid = Math.abs(b.y - WORLD_SIZE * 0.5) * 1.1 + Math.hypot(b.x - u.x, b.y - u.y) * 0.7;
-            if (dMid < bestScore) { bestScore = dMid; bestB = b; }
+            const dDef = Math.abs(b.y - defY) * 1.2 + Math.hypot(b.x - u.x, b.y - u.y) * 0.6;
+            if (dDef < bestScore) { bestScore = dDef; bestB = b; }
           }
           if (bestB) {
             goalX = bestB.rampX;
             goalY = bestB.rampY;
-            if (Math.hypot(u.x - bestB.rampX, u.y - bestB.rampY) < 42) {
+            if (Math.hypot(u.x - bestB.rampX, u.y - bestB.rampY) < 46) {
               u.roofBuilding = bestB;
               u.x = bestB.x;
               u.y = bestB.y;
               u.alt = bestB.roofAlt;
-              this.cb.onEvent(`🎯 ${u.callsign} がビル屋上（高所）へ展開！`, isAlly ? 'ally' : 'enemy', 1);
+              this.cb.onEvent(`🎯 ${u.callsign} が自陣防衛のためビル屋上へ展開！`, isAlly ? 'ally' : 'enemy', 1);
             }
+          } else {
+            goalX = ownFlag.homeX;
+            goalY = ownFlag.homeY + (isAlly ? -80 : 80);
           }
         }
       } else if (this.op.gameMode === 'CTF') {
         if (u.role === 'SCOUT') {
-          // Scout prioritizes stealing the enemy flag or intercepting enemy carrier
-          if (ownFlag.state === 'CARRIED' && Math.hypot(ownFlag.x - u.x, ownFlag.y - u.y) < 750) {
-            goalX = ownFlag.x; goalY = ownFlag.y;
-          } else if (enemyFlag.state !== 'CARRIED') {
+          // Dedicated Flag Runner: beelines enemy flag (or escorts allied carrier), never stops to duel!
+          if (enemyFlag.state !== 'CARRIED') {
             goalX = enemyFlag.x; goalY = enemyFlag.y;
           } else {
-            goalX = enemyFlag.x; goalY = enemyFlag.y; // Escort allied carrier
+            goalX = enemyFlag.x; goalY = enemyFlag.y;
           }
         } else if (u.role === 'COMMAND') {
           // Commander escorts flag carrier or holds midfield to buff squad
@@ -884,12 +922,14 @@ export class GameSim {
             goalX = ownFlag.x; goalY = ownFlag.y;
           } else {
             goalX = WORLD_SIZE * 0.5;
-            goalY = isAlly ? WORLD_SIZE * 0.56 : WORLD_SIZE * 0.44;
+            goalY = isAlly ? WORLD_SIZE * 0.54 : WORLD_SIZE * 0.46;
           }
         } else {
-          // Assault pushes for enemy flag or defends dropped own flag
+          // Assault fights midfield / breaches enemy flag defense / intercepts enemy carrier
           if (ownFlag.state !== 'HOME') {
             goalX = ownFlag.x; goalY = ownFlag.y;
+          } else if (enemyFlag.state === 'CARRIED' && enemyFlag.carrier) {
+            goalX = enemyFlag.carrier.x; goalY = enemyFlag.carrier.y;
           } else {
             goalX = enemyFlag.x; goalY = enemyFlag.y;
           }
@@ -903,11 +943,13 @@ export class GameSim {
 
       let desiredAng = Math.atan2(goalY - u.y, goalX - u.x);
       let moveFactor = wantHold ? 0.0 : 1.0;
-      if (target && !isCarryingFlag && !wantHold && u.role !== 'SUPPLY') {
+      // Flag Runner (SCOUT) & Flag Carrier never stop to duel — keep sprinting toward objective!
+      const isFlagRunner = this.op.gameMode === 'CTF' && u.role === 'SCOUT';
+      if (target && !isCarryingFlag && !isFlagRunner && !wantHold && u.role !== 'SUPPLY') {
         const tAng = Math.atan2(target.y - u.y, target.x - u.x);
         if (bestDist <= effRange * 0.85 && this.hasLineOfSight(u.x, u.y, u.alt, target.x, target.y, target.alt || 0)) {
           desiredAng = tAng;
-          moveFactor = u.role === 'SCOUT' ? 0.65 : 0.25;
+          moveFactor = 0.35;
         }
       } else if (wantHold && target) {
         desiredAng = Math.atan2(target.y - u.y, target.x - u.x);
@@ -917,7 +959,7 @@ export class GameSim {
       const inRubble = u.alt === 0 && this._isInRubble(u.x, u.y);
       const rubbleMult = inRubble ? (u.role === 'SUPPLY' ? 0.28 : 0.55) : 1.0;
       const lowSupply = u.role !== 'SUPPLY' && u.supply < 25;
-      const carrierSpd = isCarryingFlag ? (u.cmdLinked ? 1.12 : 0.96) : 1.0;
+      const carrierSpd = isCarryingFlag ? (u.cmdLinked ? 1.24 : 1.12) : 1.0;
       const spdMult = (u.state === 'RALLIED' ? 1.2 : u.state === 'SHAKEN' ? 0.68 : 1.0) * (lowSupply ? 0.72 : 1.0) * rubbleMult * carrierSpd;
 
       u.angle = this._turnToward(u.angle, desiredAng, 3.8 * dt);
@@ -1173,23 +1215,31 @@ export class GameSim {
 
       if (!hit && b.faction === 'enemy' && this.player.alive) {
         if (Math.hypot(b.x - this.player.x, b.y - this.player.y) < this.player.radius + 4) {
-          // High-ground hull-down cover reduces incoming ground fire by 25%
           const roofCover = this.player.alt > 20 && !b.fromRoof ? 0.75 : 1.0;
           const taken = (this.player.mods.has('dozer_ram') ? b.dmg * 0.8 : b.dmg) * roofCover;
           this.player.hp -= taken;
-          this.screenShake = Math.max(this.screenShake, 3);
-          this.spawnParticle(b.x, b.y, '#f87171', 0.25, 8, 1);
+          this.screenShake = Math.max(this.screenShake, 4.5);
+          // Push large screen-edge directional damage indicator!
+          const srcX = b.shooterRef ? b.shooterRef.x : (b.x - b.vx * 0.2);
+          const srcY = b.shooterRef ? b.shooterRef.y : (b.y - b.vy * 0.2);
+          this.damageIndicators.push({
+            angle: Math.atan2(srcY - this.player.y, srcX - this.player.x),
+            life: 0.9,
+            maxLife: 0.9,
+          });
+          this.spawnParticle(b.x, b.y, '#f87171', 0.28, 10, 1);
           if (this.player.hp <= 0) {
             this.player.alive = false;
             this.player.alt = 0;
             this.player.roofBuilding = null;
             this.player.respawnTimer = 6.0;
+            this.player.lastKiller = b.shooterName || '敵Muse';
             this.allyTickets = Math.max(0, this.allyTickets - 20);
-            this.spawnExplosion(this.player.x, this.player.y, 46, '#f97316');
+            this.spawnExplosion(this.player.x, this.player.y, 48, '#f97316');
             this.screenShake = 14;
             this.cb.onSfx('explosion', 1.4);
             this.cb.onRumble(0.85, 280);
-            this.cb.onEvent(`💀 ${b.shooterName || '敵Muse'} に撃破された！6秒後に再出撃（チケット -20）`, 'enemy', 2);
+            this.cb.onEvent(`💀 ${this.player.lastKiller} に撃破された！6秒後に再出撃（チケット -20）`, 'enemy', 3);
           }
           hit = true;
         }
@@ -1201,13 +1251,28 @@ export class GameSim {
           if (u.dead || u.faction === b.faction) continue;
           if (Math.hypot(b.x - u.x, b.y - u.y) < u.radius + b.size + 4) {
             let dmg = b.dmg;
-            // High-ground hull-down cover reduces incoming ground fire by 25%
             if (u.alt > 20 && !b.fromRoof) dmg *= 0.75;
             if (b.fromPlayer && (u.role === 'COMMAND' || u.role === 'SUPPLY')) {
               if (this.player.mods.has('ap_pierce')) dmg *= 1.4;
               if (this.player.mods.has('recon_drone')) dmg *= 1.35;
             }
-            if (b.fromPlayer) this.stats.damageDealt += Math.round(dmg);
+            const roundedDmg = Math.round(dmg);
+            if (b.fromPlayer) {
+              this.stats.damageDealt += roundedDmg;
+              this.hitMarkerTimer = 0.25;
+              this.hitMarkerKill = u.hp - dmg <= 0;
+              this.cb.onSfx('pop', this.hitMarkerKill ? 980 : 620);
+              this.damageNumbers.push({
+                x: u.x + (Math.random() - 0.5) * 14,
+                y: u.y + (Math.random() - 0.5) * 14,
+                z: (u.alt || 0) + 32,
+                val: roundedDmg,
+                crit: this.hitMarkerKill || b.fromRoof || u.role === 'COMMAND',
+                life: 0.95,
+                maxLife: 0.95,
+              });
+              this.spawnExplosion(b.x, b.y, 22, '#fef08a');
+            }
             this.damageUnit(u, dmg, b.fromPlayer, b.shooterName, b.shooterRef, b.fromRoof);
             if (b.splash > 0) this._applySplash(b.x, b.y, b.splash, b.dmg * 0.55, b.faction, b.fromPlayer, b.shooterName, b.shooterRef);
             if (b.pierce > 0) b.pierce--;

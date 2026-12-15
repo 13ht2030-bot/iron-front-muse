@@ -273,6 +273,56 @@
       display: flex; align-items: center; justify-content: center;
     }
 
+    /* Always-visible toggleable Controls Guide Panel (Item 1) */
+    #controlsPanel {
+      position: absolute; bottom: 32px; left: 8px;
+      background: rgba(12, 19, 30, 0.9); border: 1px solid rgba(56, 189, 248, 0.42);
+      border-radius: 8px; padding: 7px 10px; font-size: 11px; line-height: 1.5;
+      color: #e2e8f0; pointer-events: auto; max-width: 245px;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+    }
+    #controlsPanel.collapsed { display: none; }
+    .ctrl-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-weight: 900; color: #7dd3fc; margin-bottom: 3px; font-size: 11px;
+      border-bottom: 1px solid rgba(125,211,252,0.22); padding-bottom: 2px;
+    }
+    .ctrl-row { display: flex; justify-content: space-between; gap: 8px; }
+    .ctrl-key {
+      font-weight: 900; color: #fef08a; background: rgba(250,204,21,0.14);
+      border: 1px solid rgba(250,204,21,0.38); padding: 0 5px; border-radius: 4px;
+      font-size: 10px; white-space: nowrap;
+    }
+    .ctrl-warn {
+      margin-top: 3px; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 800;
+      background: rgba(250,204,21,0.14); border: 1px solid rgba(250,204,21,0.45); color: #fde047;
+    }
+
+    /* Rooftop Proximity Prompt (Item 6) */
+    #roofPrompt {
+      position: absolute; bottom: 132px; left: 50%; transform: translateX(-50%);
+      background: rgba(14, 116, 144, 0.94); border: 2px solid #7dd3fc;
+      color: #ffffff; padding: 6px 16px; border-radius: 8px;
+      font-size: 12px; font-weight: 900; letter-spacing: 0.03em;
+      box-shadow: 0 4px 20px rgba(14,165,233,0.45); white-space: nowrap;
+    }
+    #roofPrompt.hidden { display: none; }
+
+    /* Clear Death Notification Overlay (Item 4) */
+    #deathOverlay {
+      position: fixed; inset: 0; z-index: 20; pointer-events: none;
+      display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(circle, rgba(127,29,29,0.25) 0%, rgba(127,29,29,0.68) 100%);
+    }
+    #deathOverlay.hidden { display: none; }
+    .death-card {
+      background: rgba(15, 10, 14, 0.92); border: 2px solid #ef4444;
+      border-radius: 12px; padding: 16px 28px; text-align: center;
+      box-shadow: 0 0 36px rgba(239,68,68,0.5);
+    }
+    .death-title { font-size: 24px; font-weight: 900; color: #fca5a5; letter-spacing: 0.08em; }
+    .death-sub { font-size: 13px; font-weight: 700; color: #fef08a; margin-top: 6px; }
+
     /* Mobile / Compact Landscape HUD Adjustments */
     @media (max-width: 900px) {
       .hud-stats { font-size: 10px; padding: 4px 7px; }
@@ -281,6 +331,28 @@
       .controls-hint { display: none; }
       .bar-track { width: 42px; }
       .ticket-box { min-width: 78px; font-size: 11px; }
+      #controlsPanel { bottom: 162px; max-width: 200px; font-size: 10px; }
+    }
+
+    /* Portrait / Narrow Screen HUD Protection (Item 16: never clip top HUD!) */
+    @media (max-width: 700px) {
+      .hud-top {
+        top: 6px; width: 96vw; justify-content: space-between; gap: 4px;
+        padding: 4px 8px; font-size: 10px;
+      }
+      .ticket-box { min-width: 0; gap: 4px; font-size: 10px; }
+      .bar-track { width: 28px; height: 6px; }
+      #flagHudBar {
+        top: 38px; width: 96vw; padding: 3px 6px; gap: 5px;
+        font-size: 10px; flex-wrap: wrap; justify-content: center; white-space: normal;
+      }
+      .flag-pill { font-size: 9px; padding: 1px 5px; }
+      .hud-stats { top: 82px; left: 6px; font-size: 9px; padding: 4px 6px; max-width: 58vw; }
+      .hud-minimap-wrap { top: 82px; right: 6px; padding: 3px; }
+      #minimapCanvas { width: 78px; height: 78px; }
+      #eventFeed { top: auto; bottom: 118px; width: 92vw; }
+      .hud-bottom { width: 88vw; bottom: 12px; }
+      #controlsPanel { top: 214px; bottom: auto; left: 6px; max-width: 190px; font-size: 9px; padding: 5px 7px; }
     }
   </style>
 </head>
@@ -291,7 +363,7 @@
   <div id="hud">
     <div class="hud-top">
       <div class="ticket-box ally">
-        <span>BLUE</span>
+        <span>BLUE チケット</span>
         <div class="bar-track"><div id="allyTicketBar" class="bar-fill" style="width:100%;background:var(--ally)"></div></div>
         <span id="allyTicketNum">600</span>
       </div>
@@ -304,7 +376,7 @@
       <div class="ticket-box enemy">
         <span id="enemyTicketNum">600</span>
         <div class="bar-track"><div id="enemyTicketBar" class="bar-fill" style="width:100%;background:var(--enemy)"></div></div>
-        <span>RED</span>
+        <span>RED チケット</span>
       </div>
     </div>
 
@@ -322,6 +394,7 @@
       <div class="sub" id="envStatus">URBAN | CLEAR | CTF</div>
       <div class="hud-quick-btns">
         <a href="/lounge.html" class="mini-btn pad">👁 観戦ラウンジ</a>
+        <button id="controlsToggleBtn" class="mini-btn on">⌨ [H] 操作</button>
         <button id="touchToggleBtn" class="mini-btn">📱 TOUCH</button>
         <button id="muteToggleBtn" class="mini-btn on">🔊 SFX</button>
         <span id="padBadge" class="mini-btn" style="display:none">🎮 PAD</span>
@@ -334,10 +407,29 @@
 
     <div id="eventFeed"></div>
 
+    <!-- Always-visible Controls Guide (H key toggleable — Item 1) -->
+    <div id="controlsPanel">
+      <div class="ctrl-head">
+        <span>⌨ 操作ガイド</span>
+        <span style="color:#94a3b8;font-size:10px;">[H] で開閉</span>
+      </div>
+      <div class="ctrl-row"><span>前進 / 後退</span><span class="ctrl-key">W・↑ / S・↓</span></div>
+      <div class="ctrl-row"><span>車体旋回</span><span class="ctrl-key">A / D</span></div>
+      <div class="ctrl-row"><span>照準 / 射撃</span><span class="ctrl-key">マウス / 左クリック</span></div>
+      <div class="ctrl-row"><span>ブースト加速</span><span class="ctrl-key">Space</span></div>
+      <div class="ctrl-row"><span>ビル屋上 乗降</span><span class="ctrl-key">E (▲付近)</span></div>
+      <div class="ctrl-row"><span>LvUP装備選択</span><span class="ctrl-key">1 / 2 / 3</span></div>
+      <div class="ctrl-warn">⚠ Spaceはブースト（射撃は左クリック）</div>
+    </div>
+
+    <!-- Rooftop Proximity Trigger Prompt (Item 6) -->
+    <div id="roofPrompt" class="hidden">🏢 [E] キーでビル屋上へ展開！（射程+35%・火力+25%）</div>
+
     <div class="hud-bottom">
       <div class="player-panel">
         <div class="player-row">
           <span id="playerStatusText">IRON WEDGE LV.1 — HP 340/340</span>
+          <span id="rangeStatusText" style="color:#7dd3fc">射程 640m</span>
           <span id="boostStatusText" style="color:var(--gold)">BOOST READY</span>
         </div>
         <div class="hp-bar"><div id="playerHpBar" class="hp-fill" style="width:100%"></div></div>
@@ -347,7 +439,15 @@
     </div>
 
     <div class="controls-hint">
-      PC: WASD走行 / マウス照準＆射撃 / SPACEブースト / E ビル屋上展開＆降下 | PAD: 左移動 / 右照準 / RT射撃 / LTブースト / Y屋上
+      W/↑前進・S後退・A/D旋回 | マウス照準・左クリック射撃 | Spaceブースト(※射撃ではない) | E屋上 | 1/2/3 LvUP | H操作表示切替
+    </div>
+  </div>
+
+  <!-- Clear Death Notification Overlay (Item 4) -->
+  <div id="deathOverlay" class="hidden">
+    <div class="death-card">
+      <div class="death-title">💀 自機撃破！ (DESTROYED)</div>
+      <div class="death-sub" id="deathOverlaySub">リスポーンまで 5.0 秒...</div>
     </div>
   </div>
 
@@ -381,6 +481,12 @@
           <a href="/lounge.html" class="btn btn-gold" style="text-decoration:none;padding:9px 15px;">👁 AI対戦を観戦する</a>
           <button id="deployBtnTop" class="btn btn-primary" style="padding:9px 15px;">🎮 自機で参戦する</button>
         </div>
+      </div>
+
+      <!-- Always-visible Lobby Controls Box (Item 1) -->
+      <div class="tip-list" style="margin-bottom:10px;border-color:rgba(74,222,128,0.45);background:rgba(34,197,94,0.08);">
+        <b>⌨ 操作方法（ゲーム中も [H] キーで常時開閉可）：</b><br/>
+        <b>W/↑</b> 前進・<b>S/↓</b> 後退・<b>A/D</b> 車体旋回 ／ <b>マウス</b> 照準・<b>左クリック</b> 射撃（Jキー可） ／ <b>Space</b> <b>ブースト加速（※射撃ではありません！）</b> ／ <b>E</b> ビル屋上へ展開＆降下 ／ <b>1・2・3</b> レベルアップ装備選択
       </div>
 
       <div class="selector-row">
