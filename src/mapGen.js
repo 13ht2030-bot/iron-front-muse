@@ -129,8 +129,8 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
     { id: 'C', x: WORLD_SIZE - 560 + jitter(), y: WORLD_SIZE * 0.5 + jitter(), owner: 'neutral', progress: 0, radius: 138 },
   ];
 
-  const allyHQ = { x: WORLD_SIZE * 0.5, y: WORLD_SIZE - 250, hp: 1800, maxHp: 1800, radius: 52, faction: 'ally' };
-  const enemyHQ = { x: WORLD_SIZE * 0.5, y: 250, hp: 1800, maxHp: 1800, radius: 52, faction: 'enemy' };
+  const allyHQ = { x: WORLD_SIZE * 0.5, y: WORLD_SIZE - 250, hp: 2800, maxHp: 2800, radius: 52, faction: 'ally' };
+  const enemyHQ = { x: WORLD_SIZE * 0.5, y: 250, hp: 2800, maxHp: 2800, radius: 52, faction: 'enemy' };
 
   const vRoads = [560, WORLD_SIZE * 0.5, WORLD_SIZE - 560];
   const hRoads = [680, WORLD_SIZE * 0.5, WORLD_SIZE - 680];

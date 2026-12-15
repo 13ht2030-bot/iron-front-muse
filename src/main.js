@@ -520,8 +520,8 @@ document.getElementById('deployBtn').addEventListener('click', () => {
 document.getElementById('replayBtn').addEventListener('click', () => prepareBriefing());
 
 // === True Behind-the-Tank 3D Perspective TPS Camera & Mode-7 Ground Buffer ===
-const M7_W = 320;
-const M7_H = 144;
+const M7_W = 256;
+const M7_H = 112;
 const m7Canvas = document.createElement('canvas');
 m7Canvas.width = M7_W;
 m7Canvas.height = M7_H;
@@ -877,6 +877,7 @@ function render() {
   // 5. Render Perspective Sprite Stacks!
   ctx.imageSmoothingEnabled = false;
   const spriteFactor = 0.31; // Tuned for crisp hi-bit 28-slice voxel models
+  let minorTextCount = 0;    // Cap routine text draws per frame to keep 55-60fps in dense crowds
 
   for (let i = 0; i < drawList.length; i++) {
     const item = drawList[i];
@@ -911,9 +912,9 @@ function render() {
       const turn = u.angle + rot - Math.PI / 2;
       const sc = Math.max(0.22, u.scale * p.persp * spriteFactor);
 
-      // Ground shadow
-      if (item.shadowP) {
-        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      // Ground shadow (skip tiny infantry & distant units for dense-crowd FPS boost!)
+      if (item.shadowP && u.type !== 'inf' && p.forward < 640) {
+        ctx.fillStyle = 'rgba(0,0,0,0.26)';
         ctx.beginPath();
         ctx.ellipse(
           item.shadowP.sx + shakeX,
@@ -944,34 +945,42 @@ function render() {
         ctx.restore();
       }
 
-      // Tactical badges (only when within readable distance)
-      if (p.forward < 880) {
-        const badgeY = sy - 24 * sc;
-        if (u.state === 'ROUT') {
-          ctx.fillStyle = '#facc15';
-          ctx.font = 'bold 11px sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText('! ROUT', sx, badgeY);
-        } else if (u.type === 'supply') {
-          ctx.fillStyle = u.faction === 'ally' ? '#4ade80' : '#fb923c';
-          ctx.font = 'bold 10px sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText(u.returning ? '↺ DEPOT' : '✚ SUPPLY', sx, badgeY - 4);
-        } else if (u.supply < 25 && u.type === 'tank') {
-          ctx.fillStyle = '#fb923c';
-          ctx.font = 'bold 10px sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText('LOW AMMO', sx, badgeY);
-        } else if (u.type === 'cmd') {
-          const bw = Math.max(20, 26 * sc);
+      // Tactical badges & Muse Pilot Nameplates
+      if (p.forward < 860) {
+        const badgeY = sy - 26 * sc;
+        if (u.type === 'cmd') {
+          const bw = Math.max(26, 30 * sc);
           ctx.fillStyle = 'rgba(0,0,0,0.75)';
           ctx.fillRect(sx - bw / 2, badgeY - 14, bw, 5);
           ctx.fillStyle = u.faction === 'ally' ? '#38bdf8' : '#facc15';
           ctx.fillRect(sx - bw / 2, badgeY - 14, bw * (u.hp / u.maxHp), 5);
+          const label = u.callsign ? `★ ${u.callsign}` : '★ CMD';
+          ctx.font = 'bold 11px sans-serif';
+          ctx.textAlign = 'center';
+          const tw = Math.max(54, label.length * 7 + 10);
+          ctx.fillStyle = u.faction === 'ally' ? 'rgba(12, 32, 54, 0.82)' : 'rgba(54, 16, 16, 0.82)';
+          ctx.fillRect(sx - tw / 2, badgeY - 31, tw, 15);
           ctx.fillStyle = u.faction === 'ally' ? '#7dd3fc' : '#fde047';
+          ctx.fillText(label, sx, badgeY - 20);
+        } else if (u.type === 'supply' && p.forward < 650) {
+          ctx.fillStyle = u.faction === 'ally' ? '#4ade80' : '#fb923c';
           ctx.font = 'bold 10px sans-serif';
           ctx.textAlign = 'center';
-          ctx.fillText('★ CMD', sx, badgeY - 17);
+          ctx.fillText(u.returning ? '↺ DEPOT' : '✚ SUPPLY', sx, badgeY - 4);
+        } else if (minorTextCount < 10 && p.forward < 520) {
+          if (u.state === 'ROUT') {
+            ctx.fillStyle = '#facc15';
+            ctx.font = 'bold 11px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('! ROUT', sx, badgeY);
+            minorTextCount++;
+          } else if (u.supply < 25 && u.type === 'tank') {
+            ctx.fillStyle = '#fb923c';
+            ctx.font = 'bold 10px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('LOW AMMO', sx, badgeY);
+            minorTextCount++;
+          }
         }
       }
     } else if (item.kind === 'player') {

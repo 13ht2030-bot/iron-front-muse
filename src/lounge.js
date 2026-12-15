@@ -358,6 +358,18 @@ function renderSpectator() {
   }
   drawList.sort((a, b) => b.depth - a.depth);
 
+  // Bind live server Muse pilot names (including external Muse!) to frontline tanks/cmd units
+  const pilotUnitMap = new Map();
+  if (serverArena && Array.isArray(serverArena.pilots)) {
+    const allyUnits = sim.units.filter((u) => !u.dead && u.faction === 'ally' && (u.type === 'cmd' || u.type === 'tank'));
+    const enemyUnits = sim.units.filter((u) => !u.dead && u.faction === 'enemy' && (u.type === 'cmd' || u.type === 'tank'));
+    let ai = 0, ei = 0;
+    for (const pl of serverArena.pilots) {
+      const target = pl.team === 'ally' ? allyUnits[ai++] : enemyUnits[ei++];
+      if (target) pilotUnitMap.set(target.id, pl);
+    }
+  }
+
   const spriteFactor = 0.31;
   for (const item of drawList) {
     const { p } = item;
@@ -368,11 +380,26 @@ function renderSpectator() {
       const u = item.obj;
       const sc = Math.max(0.22, u.scale * p.persp * spriteFactor);
       stackEngine.drawStackCached(ctx, `${u.type}_${u.faction}`, p.sx, p.sy, u.angle + rot - Math.PI / 2, sc);
-      if (u.type === 'cmd' && p.forward < 760) {
+
+      const boundPilot = pilotUnitMap.get(u.id);
+      if (boundPilot && p.forward < 1050) {
+        const label = `${boundPilot.isExternal ? '★ ' : ''}${boundPilot.name}`;
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        const tw = Math.max(60, label.length * 7.2 + 12);
+        const ny = p.sy - 30 * sc - 14;
+        ctx.fillStyle = boundPilot.team === 'ally' ? 'rgba(8, 34, 62, 0.88)' : 'rgba(62, 14, 18, 0.88)';
+        ctx.fillRect(p.sx - tw / 2, ny - 12, tw, 16);
+        ctx.strokeStyle = boundPilot.isExternal ? '#facc15' : (boundPilot.team === 'ally' ? '#38bdf8' : '#f87171');
+        ctx.lineWidth = boundPilot.isExternal ? 1.8 : 1;
+        ctx.strokeRect(p.sx - tw / 2, ny - 12, tw, 16);
+        ctx.fillStyle = boundPilot.isExternal ? '#fef08a' : (boundPilot.team === 'ally' ? '#bae6fd' : '#fecaca');
+        ctx.fillText(label, p.sx, ny);
+      } else if (u.type === 'cmd' && p.forward < 760) {
         ctx.fillStyle = u.faction === 'ally' ? '#7dd3fc' : '#fde047';
         ctx.font = 'bold 10px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('★ CMD', p.sx, p.sy - 26 * sc);
+        ctx.fillText(u.callsign ? `★ ${u.callsign}` : '★ CMD', p.sx, p.sy - 26 * sc);
       }
     }
   }

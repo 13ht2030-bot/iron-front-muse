@@ -275,10 +275,17 @@ export class GameSim {
       hp = Math.round(110 * eMult); speed = 260; range = 360; fireCd = 1.5; dmg = 28; radius = 20; alt = 76; scale = 1.9;
     }
 
+    const cmdNamesAlly = ['Muse-Alpha', 'Muse-Logi', 'Muse-Echo', 'Muse-Viper', 'Muse-Nova'];
+    const cmdNamesEnemy = ['Muse-Bastion', 'Muse-Zero', 'Muse-Sniper', 'Muse-Flak', 'Muse-Omega'];
+    const callsign = type === 'cmd'
+      ? (isAlly ? cmdNamesAlly[this.nextUnitId % cmdNamesAlly.length] : cmdNamesEnemy[this.nextUnitId % cmdNamesEnemy.length])
+      : '';
+
     const u = {
       id: this.nextUnitId++,
       type,
       faction,
+      callsign,
       x: Math.max(80, Math.min(WORLD_SIZE - 80, x)),
       y: Math.max(80, Math.min(WORLD_SIZE - 80, y)),
       vx: 0,
@@ -707,9 +714,9 @@ export class GameSim {
 
       // Morale state
       if (!u.cmdLinked && u.hp < u.maxHp * 0.65) {
-        u.morale = Math.max(0, u.morale - 3.5 * this.op.directive.moraleMult * dt);
-      } else if (u.morale < 25) {
-        u.morale = Math.min(100, u.morale + 4.8 * dt);
+        u.morale = Math.max(0, u.morale - 2.6 * this.op.directive.moraleMult * dt);
+      } else if (u.morale < 30) {
+        u.morale = Math.min(100, u.morale + 8.5 * dt);
       }
 
       if (u.morale < 24 && u.alt === 0 && u.type !== 'cmd') {
@@ -1066,11 +1073,11 @@ export class GameSim {
       // === EMERGENT EVENT 2: COMMAND TANK DESTROYED -> MORALE CASCADE ===
       if (u.type === 'cmd') {
         if (!isAlly && fromPlayer) this.stats.cmdKills++;
-        const near = this.grid.query(u.x, u.y, 360, this.queryBuf);
+        const near = this.grid.query(u.x, u.y, 285, this.queryBuf);
         let panicked = 0;
         for (const ally of near) {
           if (ally.faction === u.faction && !ally.dead && ally.alt === 0) {
-            ally.morale = Math.max(0, ally.morale - 72 * this.op.directive.moraleMult);
+            ally.morale = Math.max(0, ally.morale - 48 * this.op.directive.moraleMult);
             panicked++;
           }
         }
@@ -1080,8 +1087,8 @@ export class GameSim {
           this.cb.onRumble(0.9, 260);
         }
         this.screenShake = Math.max(this.screenShake, 13);
-        if (!isAlly) this.cb.onEvent(`⚡ 敵指揮戦車を撃破！無線断線により敵 ${panicked} 部隊がパニック潰走！`, 'ally');
-        else this.cb.onEvent(`⚠ 味方指揮戦車が喪失！味方 ${panicked} 部隊の士気が崩壊！`, 'enemy');
+        if (!isAlly) this.cb.onEvent(`⚡ 敵指揮戦車を撃破！無線断線で敵 ${panicked} 部隊が潰走！今だ前線を押し上げろ！`, 'ally');
+        else this.cb.onEvent(`⚠ 味方指揮戦車が喪失（${panicked}部隊が動揺）→ 近づいて【鉄の楔オーラ】で立て直せ！`, 'enemy');
       }
     }
   }
@@ -1112,8 +1119,8 @@ export class GameSim {
           }
         }
       }
-      if (s.owner === 'ally') this.enemyTickets = Math.max(0, this.enemyTickets - 0.55 * dt);
-      if (s.owner === 'enemy') this.allyTickets = Math.max(0, this.allyTickets - 0.55 * dt);
+      if (s.owner === 'ally') this.enemyTickets = Math.max(0, this.enemyTickets - 0.35 * dt);
+      if (s.owner === 'enemy') this.allyTickets = Math.max(0, this.allyTickets - 0.35 * dt);
     }
 
     this.waveTimer -= dt;
