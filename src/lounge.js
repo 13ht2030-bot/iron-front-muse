@@ -354,7 +354,7 @@ function renderSpectator() {
   }
   ctx.setLineDash([]);
 
-  // Depth-sorted 3D stacks (buildings + obstacles + units)
+  // Depth-sorted 3D stacks (buildings + obstacles + army units + REAL-TIME SERVER-SYNCED MUSE PILOTS!)
   const drawList = [];
   for (const b of op.buildings) {
     if (b.destroyed) continue;
@@ -373,19 +373,12 @@ function renderSpectator() {
     const p = project3D(u.x, u.y, u.alt * 1.45, tp);
     if (p && p.sx > -140 && p.sx < W + 140) drawList.push({ kind: 'unit', obj: u, p, depth: p.forward });
   }
-  drawList.sort((a, b) => b.depth - a.depth);
-
-  // Bind live server Muse pilot names (including external Muse!) to frontline tanks/cmd units
-  const pilotUnitMap = new Map();
-  if (serverArena && Array.isArray(serverArena.pilots)) {
-    const allyUnits = sim.units.filter((u) => !u.dead && u.faction === 'ally' && (u.type === 'cmd' || u.type === 'tank'));
-    const enemyUnits = sim.units.filter((u) => !u.dead && u.faction === 'enemy' && (u.type === 'cmd' || u.type === 'tank'));
-    let ai = 0, ei = 0;
-    for (const pl of serverArena.pilots) {
-      const target = pl.team === 'ally' ? allyUnits[ai++] : enemyUnits[ei++];
-      if (target) pilotUnitMap.set(target.id, pl);
-    }
+  for (const sp of syncedPilots.values()) {
+    if (sp.hp <= 0) continue;
+    const p = project3D(sp.x, sp.y, 0, tp);
+    if (p && p.sx > -160 && p.sx < W + 160) drawList.push({ kind: 'muse', obj: sp, p, depth: p.forward });
   }
+  drawList.sort((a, b) => b.depth - a.depth);
 
   const spriteFactor = 0.31;
   for (const item of drawList) {
@@ -396,38 +389,49 @@ function renderSpectator() {
     } else if (item.kind === 'obs') {
       const o = item.obj;
       stackEngine.drawStackCached(ctx, o.key, p.sx, p.sy, o.angle + rot - Math.PI / 2, Math.max(0.22, o.scale * p.persp * spriteFactor * 1.1));
+    } else if (item.kind === 'muse') {
+      const sp = item.obj;
+      const sc = Math.max(0.28, 2.25 * p.persp * spriteFactor);
+      const turn = sp.angle + rot - Math.PI / 2;
+      if (sp.isExternal) {
+        // Hero olive 28-slice live hull + turret for external "うちの子" Muse!
+        stackEngine.drawStackLive(ctx, 'tank_player_hull', p.sx, p.sy, turn, sc);
+        stackEngine.drawStackLive(ctx, 'tank_player_turret', p.sx, p.sy, turn, sc, null, 15 * stackEngine.spacing * sc);
+      } else {
+        stackEngine.drawStackCached(ctx, sp.team === 'ally' ? 'cmd_ally' : 'cmd_enemy', p.sx, p.sy, turn, sc);
+      }
+      // Crisp floating Muse Nameplate + HP bar!
+      const label = `${sp.isExternal ? '★ ' : ''}${sp.name}`;
+      ctx.font = 'bold 11px sans-serif';
+      ctx.textAlign = 'center';
+      const tw = Math.max(66, label.length * 7.2 + 12);
+      const ny = p.sy - 32 * sc - 16;
+      ctx.fillStyle = sp.team === 'ally' ? 'rgba(8, 34, 62, 0.9)' : 'rgba(62, 14, 18, 0.9)';
+      ctx.fillRect(p.sx - tw / 2, ny - 12, tw, 16);
+      ctx.strokeStyle = sp.isExternal ? '#facc15' : (sp.team === 'ally' ? '#38bdf8' : '#f87171');
+      ctx.lineWidth = sp.isExternal ? 2 : 1;
+      ctx.strokeRect(p.sx - tw / 2, ny - 12, tw, 16);
+      ctx.fillStyle = sp.isExternal ? '#fef08a' : (sp.team === 'ally' ? '#bae6fd' : '#fecaca');
+      ctx.fillText(label, p.sx, ny);
+      // HP bar
+      const bw = Math.max(30, tw * 0.72);
+      ctx.fillStyle = 'rgba(0,0,0,0.75)';
+      ctx.fillRect(p.sx - bw / 2, ny + 6, bw, 4);
+      ctx.fillStyle = sp.team === 'ally' ? '#38bdf8' : '#f87171';
+      ctx.fillRect(p.sx - bw / 2, ny + 6, bw * Math.max(0, sp.hp / Math.max(1, sp.maxHp)), 4);
     } else {
       const u = item.obj;
       const sc = Math.max(0.22, u.scale * p.persp * spriteFactor);
       stackEngine.drawStackCached(ctx, `${u.type}_${u.faction}`, p.sx, p.sy, u.angle + rot - Math.PI / 2, sc);
-
-      const boundPilot = pilotUnitMap.get(u.id);
-      if (boundPilot && p.forward < 1050) {
-        const label = `${boundPilot.isExternal ? '★ ' : ''}${boundPilot.name}`;
-        ctx.font = 'bold 11px sans-serif';
-        ctx.textAlign = 'center';
-        const tw = Math.max(60, label.length * 7.2 + 12);
-        const ny = p.sy - 30 * sc - 14;
-        ctx.fillStyle = boundPilot.team === 'ally' ? 'rgba(8, 34, 62, 0.88)' : 'rgba(62, 14, 18, 0.88)';
-        ctx.fillRect(p.sx - tw / 2, ny - 12, tw, 16);
-        ctx.strokeStyle = boundPilot.isExternal ? '#facc15' : (boundPilot.team === 'ally' ? '#38bdf8' : '#f87171');
-        ctx.lineWidth = boundPilot.isExternal ? 1.8 : 1;
-        ctx.strokeRect(p.sx - tw / 2, ny - 12, tw, 16);
-        ctx.fillStyle = boundPilot.isExternal ? '#fef08a' : (boundPilot.team === 'ally' ? '#bae6fd' : '#fecaca');
-        ctx.fillText(label, p.sx, ny);
-      } else if (u.type === 'cmd' && p.forward < 760) {
-        ctx.fillStyle = u.faction === 'ally' ? '#7dd3fc' : '#fde047';
-        ctx.font = 'bold 10px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(u.callsign ? `★ ${u.callsign}` : '★ CMD', p.sx, p.sy - 26 * sc);
-      }
     }
   }
 
-  // 3D Waving CTF Flag Poles in Spectator View!
+  // 3D Waving CTF Flag Poles (REAL-TIME SERVER-SYNCED!)
   if (op.gameMode === 'CTF') {
+    const srcFlags = syncedFlags || sim.flags;
     for (const side of ['ally', 'enemy']) {
-      const f = sim.flags[side];
+      const f = srcFlags[side];
+      if (!f) continue;
       const baseZ = f.state === 'CARRIED' ? 32 : 0;
       const pBot = project3D(f.x, f.y, baseZ, tp);
       const pTop = project3D(f.x, f.y, baseZ + 88, tp);
@@ -454,14 +458,13 @@ function renderSpectator() {
     }
   }
 
-  // Tracers & Explosions
+  // Fast fillRect Tracers & Explosions
   for (const b of sim.bullets) {
     const p = project3D(b.x, b.y, 12, tp);
     if (!p) continue;
+    const sz = Math.max(2, b.size * p.persp * 0.72);
     ctx.fillStyle = b.color;
-    ctx.beginPath();
-    ctx.arc(p.sx, p.sy, Math.max(1.5, b.size * p.persp * 0.5), 0, Math.PI * 2);
-    ctx.fill();
+    ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
   }
   for (const pt of sim.particles) {
     const t = Math.max(0, pt.life / pt.maxLife);
@@ -475,26 +478,84 @@ function renderSpectator() {
   }
 }
 
+// === Real-Time 10Hz SSE Coordinate Sync State ===
+const syncedPilots = new Map(); // id -> { x, y, angle, tx, ty, tangle, ... }
+let syncedFlags = null;
+
+function connectSyncStream() {
+  const es = new EventSource('/api/stream');
+  es.addEventListener('sync', (ev) => {
+    try {
+      const data = JSON.parse(ev.data);
+      syncedFlags = data.flags || null;
+      el.blueScore.textContent = data.allyTickets;
+      el.redScore.textContent = data.enemyTickets;
+      el.phaseCountdown.textContent = `残 ${Math.max(0, Math.ceil(data.phaseTimer))}s`;
+      if (data.gameMode === 'CTF' && serverArena) {
+        el.matchMeta.textContent = `第${data.matchId}戦 | 🚩CTF (${data.flagScore.ally}-${data.flagScore.enemy}) | ${serverArena.mapType} | ${serverArena.weather}`;
+      }
+      const aliveIds = new Set();
+      for (const p of data.pilots) {
+        aliveIds.add(p.id);
+        const cur = syncedPilots.get(p.id);
+        if (!cur) {
+          syncedPilots.set(p.id, { ...p, tx: p.x, ty: p.y, tangle: p.angle });
+        } else {
+          cur.tx = p.x; cur.ty = p.y; cur.tangle = p.angle;
+          cur.hp = p.hp; cur.maxHp = p.maxHp; cur.firing = p.firing;
+          cur.kills = p.kills; cur.isExternal = p.isExternal;
+          // Spawn visible tracer when Muse fires!
+          if (p.firing && sim) {
+            sim.bullets.push({
+              x: cur.x + Math.cos(cur.angle) * 26,
+              y: cur.y + Math.sin(cur.angle) * 26,
+              vx: Math.cos(cur.angle) * 560,
+              vy: Math.sin(cur.angle) * 560,
+              faction: cur.team,
+              fromPlayer: false,
+              dmg: 0, splash: 0, pierce: 0, antiAir: false,
+              life: 0.65,
+              color: cur.isExternal ? '#fde047' : (cur.team === 'ally' ? '#38bdf8' : '#f87171'),
+              size: 4.2,
+            });
+          }
+        }
+      }
+      for (const k of syncedPilots.keys()) if (!aliveIds.has(k)) syncedPilots.delete(k);
+    } catch { /* ignore */ }
+  });
+}
+
 let lastTs = performance.now();
 function loop(ts) {
   const dt = Math.min(0.05, (ts - lastTs) / 1000);
   lastTs = ts;
 
+  // Smooth 60fps interpolation of 10Hz server-synced Muse pilot coordinates!
+  const lerp = 1 - Math.exp(-11 * dt);
+  for (const sp of syncedPilots.values()) {
+    sp.x += (sp.tx - sp.x) * lerp;
+    sp.y += (sp.ty - sp.y) * lerp;
+    let d = sp.tangle - sp.angle;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    sp.angle += d * lerp;
+  }
+
   if (sim) {
     sim.step(dt, { throttle: 0, turn: 0, turretAngle: 0, fire: false, boost: false });
 
-    // Follow a frontline tank/cmd matching the selected pilot's team!
-    const targetTeam = serverArena && serverArena.pilots[followIndex] ? serverArena.pilots[followIndex].team : 'ally';
-    const candidates = sim.units.filter((u) => !u.dead && u.faction === targetTeam && (u.type === 'tank' || u.type === 'cmd'));
-    const focus = candidates[followIndex % Math.max(1, candidates.length)] || sim.units[0];
+    // Lock 3D TPS chase camera directly onto the real-time server-synced Muse pilot!
+    const selPilot = serverArena && serverArena.pilots[followIndex];
+    const focus = (selPilot && syncedPilots.get(selPilot.id)) || [...syncedPilots.values()][0] || sim.units[0];
     if (focus) {
-      const rate = 1 - Math.exp(-3.5 * dt);
+      const rate = 1 - Math.exp(-7.0 * dt);
       cam.x += (focus.x - cam.x) * rate;
       cam.y += (focus.y - cam.y) * rate;
       let diff = focus.angle - cam.angle;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      cam.angle += diff * (1 - Math.exp(-2.8 * dt));
+      cam.angle += diff * (1 - Math.exp(-5.0 * dt));
     }
     renderSpectator();
   }
@@ -504,7 +565,8 @@ function loop(ts) {
 async function boot() {
   await stackEngine.loadAll('assets/slices');
   await pollServer();
-  setInterval(pollServer, 1200);
+  connectSyncStream();
+  setInterval(pollServer, 1800);
   requestAnimationFrame(loop);
 }
 

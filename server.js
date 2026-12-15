@@ -371,6 +371,7 @@ function tickArena() {
   }
 
   if (arena.phase === 'BATTLE') {
+    // 1Hz macro tick (tickets, sectors, 2ch events); 10Hz physics moves pilots & flags smoothly!
     const blueP = arena.pilots.filter((p) => p.team === 'ally');
     const redP = arena.pilots.filter((p) => p.team === 'enemy');
     arena.allyTickets = Math.max(0, arena.allyTickets - Math.max(1, 3.2 + (Math.random() - 0.48) * 6));
@@ -380,27 +381,6 @@ function tickArena() {
       s.progress = Math.max(-100, Math.min(100, s.progress + (Math.random() - 0.5) * 32));
       if (s.progress > 65) s.owner = 'ally';
       else if (s.progress < -65) s.owner = 'enemy';
-    }
-
-    // Move all pilots (External Muse uses REAL /api/agents/action throttle & turn!)
-    for (const p of arena.pilots) {
-      const ext = p.isExternal ? externalAgents.get(p.id) : null;
-      if (ext && ext.action) {
-        p.angle = (p.angle || -Math.PI / 2) + (ext.action.turn || 0) * 0.55;
-        const spd = ext.action.boost ? 130 : 85;
-        p.x = Math.max(120, Math.min(2480, p.x + Math.cos(p.angle) * (ext.action.throttle || 0) * spd));
-        p.y = Math.max(120, Math.min(2480, p.y + Math.sin(p.angle) * (ext.action.throttle || 0) * spd));
-      } else {
-        const goalY = arena.gameMode === 'CTF'
-          ? (p.team === 'ally' ? (arena.flags.enemy.carrierId === p.id ? 2280 : 320) : (arena.flags.ally.carrierId === p.id ? 320 : 2280))
-          : (p.team === 'ally' ? 1150 : 1450);
-        const dx = (1300 + Math.sin(arena.phaseTimer * 0.2 + p.name.length) * 520) - p.x;
-        const dy = goalY - p.y;
-        p.angle = Math.atan2(dy, dx);
-        p.x = Math.max(200, Math.min(2400, p.x + Math.cos(p.angle) * 75));
-        p.y = Math.max(200, Math.min(2400, p.y + Math.sin(p.angle) * 75));
-      }
-      if (Math.random() < 0.22) p.kills += 1;
     }
 
     // CTF flag pickup & capture check on server!
@@ -580,6 +560,24 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // === Real-Time 10Hz Coordinate Sync Stream (SSE) ===
+  if (p === '/api/stream' && req.method === 'GET') {
+    if (sseClients.size >= 200) {
+      return sendJson(res, 503, { error: 'Too many spectator streams' });
+    }
+    res.writeHead(200, {
+      ...SEC_HEADERS,
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+    });
+    res.write(`event: sync\ndata: ${JSON.stringify(buildSyncPayload())}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => sseClients.delete(res));
+    return;
+  }
+
   // === Public Read-Only Spectator Endpoints ===
   if (p === '/api/arena' && req.method === 'GET') {
     return sendJson(res, 200, {
@@ -726,6 +724,136 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
+// === 10Hz Authoritative Real-Time Pilot Physics & SSE Broadcaster ===
+const sseClients = new Set();
+
+function buildSyncPayload() {
+  return {
+    t: Date.now(),
+    matchId: arena.matchId,
+    phase: arena.phase,
+    phaseTimer: arena.phaseTimer,
+    gameMode: arena.gameMode,
+    allyTickets: Math.ceil(arena.allyTickets),
+    enemyTickets: Math.ceil(arena.enemyTickets),
+    flagScore: arena.flagScore,
+    flags: arena.flags,
+    pilots: arena.pilots.map((p) => ({
+      id: p.id,
+      name: p.name,
+      team: p.team,
+      chassis: p.chassis,
+      isExternal: !!p.isExternal,
+      x: Math.round(p.x),
+      y: Math.round(p.y),
+      angle: Number((p.angle || 0).toFixed(3)),
+      hp: Math.round(p.hp ?? 340),
+      maxHp: p.maxHp ?? 340,
+      firing: !!p.firing,
+      boost: !!p.boost,
+      kills: p.kills || 0,
+      flagCaps: p.flagCaps || 0,
+    })),
+  };
+}
+
+function tickPhysics10Hz() {
+  const dt = 0.1;
+  if (arena.phase === 'BATTLE') {
+    for (const p of arena.pilots) {
+      if (p.maxHp == null) { p.maxHp = p.chassis === 'bastion_heavy' ? 520 : p.chassis === 'viper_recon' ? 270 : 340; p.hp = p.maxHp; }
+      if (p.respawn > 0) {
+        p.respawn -= dt;
+        p.firing = false;
+        if (p.respawn <= 0) {
+          p.hp = p.maxHp;
+          p.x = 1300 + (Math.random() - 0.5) * 240;
+          p.y = p.team === 'ally' ? 2180 : 420;
+        }
+        continue;
+      }
+
+      const ext = p.isExternal ? externalAgents.get(p.id) : null;
+      const baseSpd = p.chassis === 'viper_recon' ? 190 : p.chassis === 'bastion_heavy' ? 125 : 150;
+      if (ext && ext.action) {
+        p.angle = (p.angle ?? (p.team === 'ally' ? -Math.PI / 2 : Math.PI / 2)) + (ext.action.turn || 0) * 2.4 * dt;
+        const spd = ext.action.boost ? baseSpd * 1.55 : baseSpd;
+        p.x = Math.max(100, Math.min(2500, p.x + Math.cos(p.angle) * (ext.action.throttle || 0) * spd * dt));
+        p.y = Math.max(100, Math.min(2500, p.y + Math.sin(p.angle) * (ext.action.throttle || 0) * spd * dt));
+        p.firing = !!ext.action.fire;
+        p.boost = !!ext.action.boost;
+      } else {
+        const goalY = arena.gameMode === 'CTF'
+          ? (p.team === 'ally' ? (arena.flags.enemy.carrierId === p.id ? 2280 : 320) : (arena.flags.ally.carrierId === p.id ? 320 : 2280))
+          : (p.team === 'ally' ? 1150 : 1450);
+        const goalX = 1300 + Math.sin(Date.now() * 0.0006 + p.name.length * 1.7) * 580;
+        const desired = Math.atan2(goalY - p.y, goalX - p.x);
+        let diff = desired - (p.angle || 0);
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        p.angle = (p.angle || 0) + Math.max(-2.4 * dt, Math.min(2.4 * dt, diff));
+        p.x = Math.max(140, Math.min(2460, p.x + Math.cos(p.angle) * baseSpd * 0.72 * dt));
+        p.y = Math.max(140, Math.min(2460, p.y + Math.sin(p.angle) * baseSpd * 0.72 * dt));
+        p.firing = Math.random() < 0.35;
+        p.boost = false;
+      }
+
+      // Real server-side PvP firing check between Muse pilots!
+      p.fireCd = Math.max(0, (p.fireCd || 0) - dt);
+      if (p.firing && p.fireCd <= 0) {
+        p.fireCd = 0.45;
+        for (const e of arena.pilots) {
+          if (e.team === p.team || e.respawn > 0) continue;
+          const dx = e.x - p.x;
+          const dy = e.y - p.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 360) {
+            let adiff = Math.atan2(dy, dx) - p.angle;
+            while (adiff > Math.PI) adiff -= Math.PI * 2;
+            while (adiff < -Math.PI) adiff += Math.PI * 2;
+            if (Math.abs(adiff) < 0.38) {
+              e.hp = (e.hp ?? 340) - 48;
+              if (e.hp <= 0) {
+                e.hp = 0;
+                e.respawn = 4.0;
+                e.deaths = (e.deaths || 0) + 1;
+                p.kills = (p.kills || 0) + 1;
+                // Drop carried flag if killed!
+                for (const side of ['ally', 'enemy']) {
+                  if (arena.flags[side].carrierId === e.id) {
+                    arena.flags[side].state = 'DROPPED';
+                    arena.flags[side].carrierId = null;
+                  }
+                }
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Keep carried flags glued to carrier at 10Hz
+    if (arena.gameMode === 'CTF') {
+      for (const side of ['ally', 'enemy']) {
+        const f = arena.flags[side];
+        if (f.state === 'CARRIED' && f.carrierId) {
+          const c = arena.pilots.find((x) => x.id === f.carrierId);
+          if (c && !(c.respawn > 0)) { f.x = c.x; f.y = c.y; }
+        }
+      }
+    }
+  }
+
+  // Broadcast to all connected SSE spectators!
+  if (sseClients.size > 0) {
+    const msg = `event: sync\ndata: ${JSON.stringify(buildSyncPayload())}\n\n`;
+    for (const client of sseClients) {
+      try { client.write(msg); } catch { sseClients.delete(client); }
+    }
+  }
+}
+
 async function boot() {
   if (db.enabled) {
     const past = await db.loadRecentThreads(10);
@@ -744,6 +872,7 @@ async function boot() {
 
   await startTeamingPhase();
   setInterval(tickArena, 1000);
+  setInterval(tickPhysics10Hz, 100);
 
   server.listen(PORT, HOST, () => {
     console.log(`IRON FRONT Muse-Only Server listening on http://${HOST}:${PORT}`);
