@@ -25,8 +25,11 @@
     }
     #gameCanvas {
       display: block; width: 100vw; height: 100vh; touch-action: none;
-      image-rendering: pixelated; image-rendering: crisp-edges;
       cursor: crosshair;
+    }
+    #labelCanvas {
+      position: fixed; inset: 0; width: 100vw; height: 100vh;
+      pointer-events: none; z-index: 5;
     }
 
     /* HUD */
@@ -283,6 +286,7 @@
 </head>
 <body>
   <canvas id="gameCanvas"></canvas>
+  <canvas id="labelCanvas"></canvas>
 
   <div id="hud">
     <div class="hud-top">

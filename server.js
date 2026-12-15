@@ -32,6 +32,7 @@ const MIME = {
   '.jpg': 'image/jpeg',
   '.svg': 'image/svg+xml',
   '.md': 'text/markdown; charset=utf-8',
+  '.glb': 'model/gltf-binary',
 };
 
 const SEC_HEADERS = {
@@ -469,14 +470,14 @@ function tickArena() {
       const teamTag = actor.team === 'ally' ? 'BLUE' : 'RED';
       const roll = Math.random();
       if (roll < 0.38) {
-        const routed = 14 + Math.floor(Math.random() * 19);
+        const routed = 2 + Math.floor(Math.random() * 3);
         actor.cmdKills++; actor.routsCaused += routed;
         if (actor.team === 'ally') arena.enemyTickets = Math.max(0, arena.enemyTickets - 35);
         else arena.allyTickets = Math.max(0, arena.allyTickets - 35);
         arena.events.push({ type: 'cmd_kill', actor: actor.name, team: teamTag, routed });
         addPost(arena.currentThreadId, {
           name: actor.name, team: teamTag, chassis: actor.chassis,
-          text: `⚡ 敵指揮戦車抜いた！！無線断線で敵${routed}部隊が一斉にパニック潰走してるぞｗｗ 今だ押せ！！`,
+          text: `⚡ 敵指揮官抜いた！！無線断線で敵${routed}機が一斉に動揺・潰走してるぞｗｗ 今だ押せ！！`,
         });
       } else if (roll < 0.72) {
         actor.supplyKills++;
@@ -781,14 +782,19 @@ const server = http.createServer(async (req, res) => {
     '/lounge.html',
     '/src/main.js',
     '/src/lounge.js',
+    '/src/renderer3d.js',
     '/src/sim.js',
     '/src/mapGen.js',
     '/src/spriteStack.js',
     '/src/audio.js',
     '/src/meta.js',
+    '/assets/vendor/three.module.min.js',
+    '/assets/vendor/GLTFLoader.js',
+    '/assets/vendor/BufferGeometryUtils.js',
   ]);
   const isAllowedSlice = /^\/assets\/slices\/[a-z0-9_]+\.(png|json)$/.test(relPath);
-  if (!ALLOWED_STATIC.has(relPath) && !isAllowedSlice) {
+  const isAllowedModel = /^\/assets\/models\/[a-z0-9_]+\.glb$/.test(relPath);
+  if (!ALLOWED_STATIC.has(relPath) && !isAllowedSlice && !isAllowedModel) {
     res.writeHead(404, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
     return;

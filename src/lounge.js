@@ -6,14 +6,14 @@
  * 3) Allow humans to post into the thread or skip phases
  */
 
-import { SpriteStackEngine } from './spriteStack.js';
+import { Renderer3D } from './renderer3d.js';
 import { generateOperation, WORLD_SIZE } from './mapGen.js';
 import { GameSim } from './sim.js';
 import { loadMeta } from './meta.js';
 
 const canvas = document.getElementById('specCanvas');
-const ctx = canvas.getContext('2d');
-const stackEngine = new SpriteStackEngine();
+const labelCanvas = document.getElementById('specLabelCanvas');
+const renderer3d = new Renderer3D(canvas, labelCanvas);
 const meta = loadMeta();
 
 let currentMatchId = -1;
@@ -25,20 +25,6 @@ let followIndex = 0; // which AI unit / pilot to follow in 3D TPS cam
 let lastPostCount = 0;
 
 const cam = { x: WORLD_SIZE * 0.5, y: WORLD_SIZE * 0.6, angle: -Math.PI / 2 };
-
-// Mode-7 perspective ground buffer
-const M7_W = 280;
-const M7_H = 128;
-const m7Canvas = document.createElement('canvas');
-m7Canvas.width = M7_W;
-m7Canvas.height = M7_H;
-const m7Ctx = m7Canvas.getContext('2d');
-const m7Img = m7Ctx.createImageData(M7_W, M7_H);
-const m7Buf = new Uint32Array(m7Img.data.buffer);
-
-const TPS_CAM_DIST = 126;
-const TPS_CAM_HEIGHT = 68;
-const TPS_MAX_DIST = 1700;
 
 const el = {
   phasePill: document.getElementById('phasePill'),
@@ -59,9 +45,7 @@ const el = {
 
 function resize() {
   const rect = canvas.parentElement.getBoundingClientRect();
-  canvas.width = Math.max(320, Math.floor(rect.width));
-  canvas.height = Math.max(200, Math.floor(rect.height));
-  ctx.imageSmoothingEnabled = false;
+  renderer3d.resize(Math.max(320, Math.floor(rect.width)), Math.max(200, Math.floor(rect.height)));
 }
 window.addEventListener('resize', resize);
 resize();
@@ -127,6 +111,7 @@ function syncVisualSim(arenaData) {
   });
   sim.player.alive = false;
   sim.player.respawnTimer = 999999;
+  renderer3d.setupOperation(op);
 }
 
 function renderPilotBar(pilots) {
@@ -262,211 +247,9 @@ async function pollServer() {
   } catch { /* ignore */ }
 }
 
-// === 3D TPS Spectator Renderer (Vivid Blue Sky + Mode-7 + Hi-Bit 28-Slice Stacks) ===
-function getTpsParams() {
-  const W = canvas.width;
-  const H = canvas.height;
-  const horizonY = Math.round(H * 0.34);
-  const focal = H * 0.78;
-  const cos = Math.cos(cam.angle);
-  const sin = Math.sin(cam.angle);
-  const eyeX = cam.x - cos * TPS_CAM_DIST;
-  const eyeY = cam.y - sin * TPS_CAM_DIST;
-  return { W, H, horizonY, focal, cos, sin, eyeX, eyeY };
-}
-
-function project3D(wx, wy, wz = 0, tp) {
-  const dx = wx - tp.eyeX;
-  const dy = wy - tp.eyeY;
-  const forward = dx * tp.cos + dy * tp.sin;
-  if (forward < 24 || forward > TPS_MAX_DIST) return null;
-  const right = -dx * tp.sin + dy * tp.cos;
-  const persp = tp.focal / forward;
-  return { sx: tp.W * 0.5 + right * persp, sy: tp.horizonY + (TPS_CAM_HEIGHT - wz) * persp, forward, persp };
-}
-
+// === True 3D WebGL2 Spectator Renderer (Three.js + Blender .glb) ===
 function renderSpectator() {
   if (!sim || !op) return;
-  const tp = getTpsParams();
-  const { W, H, horizonY, focal, cos, sin, eyeX, eyeY } = tp;
-  const rot = -cam.angle - Math.PI / 2;
-  const isDesert = op.mapType === 'DESERT';
-  const wId = op.weather.id;
-
-  // Sky
-  const grad = ctx.createLinearGradient(0, 0, 0, horizonY + 12);
-  if (wId === 'NIGHT') { grad.addColorStop(0, '#071126'); grad.addColorStop(1, '#264366'); }
-  else if (wId === 'SANDSTORM') { grad.addColorStop(0, '#7c5628'); grad.addColorStop(1, '#e2b978'); }
-  else if (wId === 'RAIN') { grad.addColorStop(0, '#27435c'); grad.addColorStop(1, '#7a9ab5'); }
-  else {
-    grad.addColorStop(0, '#0369a1');
-    grad.addColorStop(0.5, '#0ea5e9');
-    grad.addColorStop(0.86, '#7dd3fc');
-    grad.addColorStop(1, isDesert ? '#fef3c7' : '#e0f2fe');
-  }
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, W, horizonY + 4);
-
-  // Clouds on CLEAR
-  const wrapW = W * 2;
-  const offset = (((-cam.angle / (Math.PI * 2)) * wrapW) % wrapW + wrapW) % wrapW;
-  if (wId === 'CLEAR') {
-    for (let rep = -1; rep <= 1; rep++) {
-      const baseX = rep * wrapW + ((offset + sim.time * 12) % wrapW) - wrapW * 0.5;
-      for (let i = 0; i < 8; i++) {
-        const cx = baseX + (i / 8) * wrapW;
-        const cy = horizonY * (0.24 + ((i * 29) % 42) / 100);
-        ctx.fillStyle = 'rgba(255,255,255,0.85)';
-        ctx.fillRect(Math.round(cx), Math.round(cy), 56, 14);
-        ctx.fillRect(Math.round(cx + 12), Math.round(cy - 8), 32, 10);
-      }
-    }
-  }
-
-  // Horizon skyline
-  ctx.fillStyle = wId === 'NIGHT' ? '#0d1a2c' : isDesert ? '#b89464' : '#6b87a3';
-  for (let rep = -1; rep <= 1; rep++) {
-    const baseX = rep * wrapW + offset - wrapW * 0.5;
-    for (let i = 0; i < 32; i++) {
-      const bx = baseX + (i / 32) * wrapW;
-      const bh = 10 + ((i * 37) % 28);
-      ctx.fillRect(bx, horizonY - bh, wrapW / 32 + 2, bh + 4);
-    }
-  }
-
-  // Mode-7 Ground
-  const gPix = op.getGroundPixels();
-  const gw = op.gw;
-  const gScale = op.gScale;
-  const groundH = H - horizonY;
-  const fogR = wId === 'NIGHT' ? 24 : isDesert ? 232 : 178;
-  const fogG = wId === 'NIGHT' ? 38 : isDesert ? 204 : 216;
-  const fogB = wId === 'NIGHT' ? 56 : isDesert ? 158 : 242;
-  const oobCol = (255 << 24) | (fogB << 16) | (fogG << 8) | fogR;
-  const invFocal = 1 / focal;
-  const scaleX = W / M7_W;
-
-  for (let row = 0; row < M7_H; row++) {
-    const sy = horizonY + ((row + 0.5) / M7_H) * groundH;
-    const forward = (TPS_CAM_HEIGHT * focal) / (sy - horizonY);
-    const rowIdx = row * M7_W;
-    if (forward > TPS_MAX_DIST * 1.1) { m7Buf.fill(oobCol, rowIdx, rowIdx + M7_W); continue; }
-    const rightStep = scaleX * forward * invFocal;
-    const right0 = -M7_W * 0.5 * rightStep;
-    let wx = (eyeX + forward * cos - right0 * sin) * gScale;
-    let wy = (eyeY + forward * sin + right0 * cos) * gScale;
-    const dwx = -rightStep * sin * gScale;
-    const dwy = rightStep * cos * gScale;
-    for (let col = 0; col < M7_W; col++) {
-      const ix = wx | 0; const iy = wy | 0;
-      m7Buf[rowIdx + col] = (ix >= 0 && ix < gw && iy >= 0 && iy < gw) ? gPix[iy * gw + ix] : oobCol;
-      wx += dwx; wy += dwy;
-    }
-  }
-  m7Ctx.putImageData(m7Img, 0, 0);
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(m7Canvas, 0, horizonY, W, groundH + 4);
-
-  // Supply & Radio Links
-  ctx.lineWidth = 1.6;
-  for (const l of sim.radioLinks) {
-    const p1 = project3D(l.x1, l.y1, 12, tp);
-    const p2 = project3D(l.x2, l.y2, 10, tp);
-    if (!p1 || !p2) continue;
-    ctx.strokeStyle = l.faction === 'ally' ? 'rgba(56,189,248,0.28)' : 'rgba(250,204,21,0.34)';
-    ctx.beginPath(); ctx.moveTo(p1.sx, p1.sy); ctx.lineTo(p2.sx, p2.sy); ctx.stroke();
-  }
-  ctx.lineWidth = 2.2;
-  ctx.setLineDash([6, 4]);
-  for (const l of sim.supplyLinks) {
-    const p1 = project3D(l.x1, l.y1, 12, tp);
-    const p2 = project3D(l.x2, l.y2, 10, tp);
-    if (!p1 || !p2) continue;
-    ctx.strokeStyle = l.faction === 'ally' ? 'rgba(74,222,128,0.75)' : 'rgba(251,146,60,0.75)';
-    ctx.beginPath(); ctx.moveTo(p1.sx, p1.sy); ctx.lineTo(p2.sx, p2.sy); ctx.stroke();
-  }
-  ctx.setLineDash([]);
-
-  // Depth-sorted 3D stacks (buildings + obstacles + army units + REAL-TIME SERVER-SYNCED MUSE PILOTS!)
-  const drawList = [];
-  for (const b of op.buildings) {
-    if (b.destroyed) continue;
-    const p = project3D(b.x, b.y, 0, tp);
-    if (p && p.sx > -140 && p.sx < W + 140) drawList.push({ kind: 'bldg', obj: b, p, depth: p.forward });
-  }
-  if (op.obstacles) {
-    for (const o of op.obstacles) {
-      if (o.destroyed) continue;
-      const p = project3D(o.x, o.y, 0, tp);
-      if (p && p.sx > -140 && p.sx < W + 140) drawList.push({ kind: 'obs', obj: o, p, depth: p.forward });
-    }
-  }
-  for (const u of sim.units) {
-    if (u.dead) continue;
-    const p = project3D(u.x, u.y, u.alt * 1.45, tp);
-    if (p && p.sx > -140 && p.sx < W + 140) drawList.push({ kind: 'unit', obj: u, p, depth: p.forward });
-  }
-  for (const sp of syncedPilots.values()) {
-    if (sp.hp <= 0) continue;
-    const p = project3D(sp.x, sp.y, 0, tp);
-    if (p && p.sx > -160 && p.sx < W + 160) drawList.push({ kind: 'muse', obj: sp, p, depth: p.forward });
-  }
-  drawList.sort((a, b) => b.depth - a.depth);
-
-  const spriteFactor = 0.31;
-  for (const item of drawList) {
-    const { p } = item;
-    if (item.kind === 'bldg') {
-      const b = item.obj;
-      stackEngine.drawStackCached(ctx, b.key, p.sx, p.sy, b.angle + rot - Math.PI / 2, Math.max(0.22, b.scale * p.persp * spriteFactor * 1.2), b.hp / b.maxHp);
-    } else if (item.kind === 'obs') {
-      const o = item.obj;
-      stackEngine.drawStackCached(ctx, o.key, p.sx, p.sy, o.angle + rot - Math.PI / 2, Math.max(0.22, o.scale * p.persp * spriteFactor * 1.1));
-    } else if (item.kind === 'muse') {
-      const sp = item.obj;
-      const sc = Math.max(0.28, 2.25 * p.persp * spriteFactor);
-      const turn = sp.angle + rot - Math.PI / 2;
-      if (sp.isExternal) {
-        // Hero olive 28-slice live hull + turret for external "うちの子" Muse!
-        stackEngine.drawStackLive(ctx, 'tank_player_hull', p.sx, p.sy, turn, sc);
-        stackEngine.drawStackLive(ctx, 'tank_player_turret', p.sx, p.sy, turn, sc, null, 15 * stackEngine.spacing * sc);
-      } else {
-        stackEngine.drawStackCached(ctx, sp.team === 'ally' ? 'cmd_ally' : 'cmd_enemy', p.sx, p.sy, turn, sc);
-      }
-      // Crisp floating Muse Nameplate + HP bar!
-      const label = `${sp.isExternal ? '★ ' : ''}${sp.name}`;
-      ctx.font = 'bold 11px sans-serif';
-      ctx.textAlign = 'center';
-      const tw = Math.max(66, label.length * 7.2 + 12);
-      const ny = p.sy - 32 * sc - 16;
-      ctx.fillStyle = sp.team === 'ally' ? 'rgba(8, 34, 62, 0.9)' : 'rgba(62, 14, 18, 0.9)';
-      ctx.fillRect(p.sx - tw / 2, ny - 12, tw, 16);
-      ctx.strokeStyle = sp.isExternal ? '#facc15' : (sp.team === 'ally' ? '#38bdf8' : '#f87171');
-      ctx.lineWidth = sp.isExternal ? 2 : 1;
-      ctx.strokeRect(p.sx - tw / 2, ny - 12, tw, 16);
-      ctx.fillStyle = sp.isExternal ? '#fef08a' : (sp.team === 'ally' ? '#bae6fd' : '#fecaca');
-      ctx.fillText(label, p.sx, ny);
-      // HP bar
-      const bw = Math.max(30, tw * 0.72);
-      ctx.fillStyle = 'rgba(0,0,0,0.75)';
-      ctx.fillRect(p.sx - bw / 2, ny + 6, bw, 4);
-      ctx.fillStyle = sp.team === 'ally' ? '#38bdf8' : '#f87171';
-      ctx.fillRect(p.sx - bw / 2, ny + 6, bw * Math.max(0, sp.hp / Math.max(1, sp.maxHp)), 4);
-    } else {
-      const u = item.obj;
-      const sc = Math.max(0.22, u.scale * p.persp * spriteFactor);
-      stackEngine.drawStackCached(ctx, `${u.type}_${u.faction}`, p.sx, p.sy, u.angle + rot - Math.PI / 2, sc);
-      if (u.callsign && p.forward < 950) {
-        const ny = p.sy - 26 * sc - 12;
-        ctx.font = 'bold 10px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = u.faction === 'ally' ? '#bae6fd' : '#fecaca';
-        ctx.fillText(`${u.roleIcon || ''}${u.callsign}`, p.sx, ny);
-      }
-    }
-  }
-
-  // Non-obstructive 3D Waving CTF Flag Poles (REAL-TIME SERVER-SYNCED!)
   if (op.gameMode === 'CTF') {
     const srcFlags = syncedFlags || sim.flags;
     const specFlagEl = document.getElementById('specFlagStatus');
@@ -474,54 +257,13 @@ function renderSpectator() {
       const fmt = (f) => !f ? '自陣' : f.state === 'HOME' ? '自陣' : f.state === 'DROPPED' ? '落下中' : '奪取中!';
       specFlagEl.textContent = `🔵旗:${fmt(srcFlags.ally)} | 🔴旗:${fmt(srcFlags.enemy)}`;
     }
-    for (const side of ['ally', 'enemy']) {
-      const f = srcFlags[side];
-      if (!f) continue;
-      const baseZ = f.state === 'CARRIED' ? 24 : 0;
-      const poleH = f.state === 'CARRIED' ? 32 : 58;
-      const pBot = project3D(f.x, f.y, baseZ, tp);
-      const pTop = project3D(f.x, f.y, baseZ + poleH, tp);
-      if (!pBot || !pTop || pBot.forward < 85) continue;
-      ctx.strokeStyle = '#f8fafc';
-      ctx.lineWidth = Math.max(1.8, 3.0 * pBot.persp * 0.42);
-      ctx.beginPath();
-      ctx.moveTo(pBot.sx, pBot.sy); ctx.lineTo(pTop.sx, pTop.sy);
-      ctx.stroke();
-      const fw = Math.max(14, 28 * pTop.persp * 0.52);
-      const fh = Math.max(9, 17 * pTop.persp * 0.52);
-      const wave = Math.sin(sim.time * 9 + (side === 'ally' ? 0 : 2)) * 3;
-      ctx.fillStyle = side === 'ally' ? '#0ea5e9' : '#ef4444';
-      ctx.beginPath();
-      ctx.moveTo(pTop.sx, pTop.sy);
-      ctx.lineTo(pTop.sx + fw, pTop.sy + fh * 0.45 + wave);
-      ctx.lineTo(pTop.sx, pTop.sy + fh);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 11px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(side === 'ally' ? '🚩 BLUE' : '🚩 RED', pTop.sx, pTop.sy - 6);
-    }
   }
-
-  // Fast fillRect Tracers & Explosions
-  for (const b of sim.bullets) {
-    const p = project3D(b.x, b.y, 12, tp);
-    if (!p) continue;
-    const sz = Math.max(2, b.size * p.persp * 0.72);
-    ctx.fillStyle = b.color;
-    ctx.fillRect(p.sx - sz * 0.5, p.sy - sz * 0.5, sz, sz);
-  }
-  for (const pt of sim.particles) {
-    const t = Math.max(0, pt.life / pt.maxLife);
-    const p = project3D(pt.x, pt.y, (1 - t) * 26 + 8, tp);
-    if (!p) continue;
-    ctx.save(); ctx.globalAlpha = t;
-    ctx.fillStyle = pt.color;
-    const sz = Math.max(2, pt.size * p.persp * 0.8);
-    ctx.fillRect(p.sx - sz / 2, p.sy - sz / 2, sz, sz);
-    ctx.restore();
-  }
+  renderer3d.renderFrame(op, sim, cam, {
+    isSpectator: true,
+    syncedPilots,
+    syncedFlags,
+    paused: false,
+  });
 }
 
 // === Real-Time 10Hz SSE Coordinate Sync State ===
@@ -609,7 +351,7 @@ function loop(ts) {
 }
 
 async function boot() {
-  await stackEngine.loadAll('assets/slices');
+  await renderer3d.loadAllModels();
   await pollServer();
   connectSyncStream();
   setInterval(pollServer, 1800);
