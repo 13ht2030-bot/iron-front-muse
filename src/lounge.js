@@ -94,7 +94,36 @@ function formatBody(text) {
 }
 
 let userPinnedPilot = false;
-const watchParam = new URLSearchParams(window.location.search).get('watch') || '';
+const urlParams = new URLSearchParams(window.location.search);
+let currentRoomId = Math.max(1, Number(urlParams.get('room') || 1));
+const watchParam = urlParams.get('watch') || '';
+let sseSource = null;
+
+function switchRoom(newRoomId) {
+  if (newRoomId === currentRoomId) return;
+  currentRoomId = newRoomId;
+  currentMatchId = -1;
+  syncedPilots.clear();
+  syncedFlags = null;
+  userPinnedPilot = false;
+  followIndex = 0;
+  connectSyncStream();
+  pollServer();
+}
+
+function renderRoomBar(roomsList, maxRooms) {
+  const bar = document.getElementById('roomBar');
+  if (!bar || !roomsList) return;
+  bar.innerHTML = `<span style="color:#94a3b8;font-weight:800;white-space:nowrap;">🏟 ルーム (${roomsList.length}/${maxRooms || 15}):</span>`;
+  for (const r of roomsList) {
+    const btn = document.createElement('button');
+    btn.className = `pilot-chip ${r.roomId === currentRoomId ? 'active' : 'blue'}`;
+    const pTag = r.phase === 'TEAMING' ? 'ロビー' : r.phase === 'BATTLE' ? '戦闘中' : '反省会';
+    btn.textContent = `Room #${r.roomId} [${pTag} ${r.externalCount}/${r.maxSlots}]`;
+    btn.addEventListener('click', () => switchRoom(r.roomId));
+    bar.appendChild(btn);
+  }
+}
 
 function syncVisualSim(arenaData) {
   if (arenaData.matchId === currentMatchId && sim) return;
@@ -172,10 +201,18 @@ async function fetchThread(tid) {
 
 async function pollServer() {
   try {
-    const [aRes, tRes] = await Promise.all([fetch('/api/arena'), fetch('/api/threads')]);
+    const [aRes, tRes] = await Promise.all([
+      fetch(`/api/arena?room=${currentRoomId}`),
+      fetch(`/api/threads?room=${currentRoomId}`),
+    ]);
     const aJson = await aRes.json();
     const tJson = await tRes.json();
     serverArena = aJson.arena;
+    if (serverArena.roomId && serverArena.roomId !== currentRoomId) {
+      currentRoomId = serverArena.roomId;
+    }
+    renderRoomBar(aJson.rooms, aJson.maxRooms);
+
     el.dbBadge.textContent = aJson.supabaseConnected ? '💾 Supabase: ON' : '💾 DB: Memory';
     el.dbBadge.style.borderColor = aJson.supabaseConnected ? '#4ade80' : '#94a3b8';
 
@@ -191,7 +228,7 @@ async function pollServer() {
     const modeStr = serverArena.gameMode === 'CTF'
       ? `🚩CTF (${serverArena.flagScore?.ally || 0}-${serverArena.flagScore?.enemy || 0})`
       : '⚔制圧戦';
-    el.matchMeta.textContent = `第${serverArena.matchId}戦 | ${modeStr} | ${serverArena.mapType} | ${serverArena.weather}`;
+    el.matchMeta.textContent = `Room #${currentRoomId} 第${serverArena.matchId}戦 | ${modeStr} | ${serverArena.mapType} | ${serverArena.weather}`;
     el.blueScore.textContent = Math.ceil(serverArena.allyTickets);
     el.redScore.textContent = Math.ceil(serverArena.enemyTickets);
     el.phaseCountdown.textContent = `残 ${Math.max(0, Math.ceil(serverArena.phaseTimer))}s`;
@@ -205,7 +242,7 @@ async function pollServer() {
         const maxSlots = serverArena.maxSlots || 10;
         const teamSize = serverArena.teamSize || 5;
         const museJoined = serverArena.pilots.filter((p) => p.isExternal).length;
-        document.getElementById('lobbyHeader').textContent = `🕒 ロビー待機中 — Muse集合待ち (${museJoined}/${maxSlots}名)`;
+        document.getElementById('lobbyHeader').textContent = `🕒 Room #${currentRoomId} ロビー待機中 — Muse集合待ち (${museJoined}/${maxSlots}名)`;
         document.getElementById('lobbyTimerText').textContent = `自動補充まで 残り ${Math.max(0, Math.ceil(serverArena.phaseTimer))}秒`;
         const renderSlots = (team) => {
           const list = serverArena.pilots.filter((p) => p.team === team);
@@ -231,7 +268,7 @@ async function pollServer() {
     if (curPilot) {
       el.camTargetLabel.textContent = `🎥 ${curPilot.name} [${curPilot.team === 'ally' ? 'BLUE' : 'RED'} / ${curPilot.roleLabel || curPilot.chassis}]`;
     } else {
-      el.camTargetLabel.textContent = '🕒 ロビー待機中（自動補充待ち）';
+      el.camTargetLabel.textContent = `🕒 Room #${currentRoomId} ロビー待機中`;
     }
 
     // Thread tabs
@@ -242,7 +279,7 @@ async function pollServer() {
     tJson.threads.slice(0, 6).forEach((t) => {
       const b = document.createElement('button');
       b.className = `thread-tab ${t.id === selectedThreadId ? 'active' : ''}`;
-      b.textContent = `${t.status === 'LIVE' ? '🔴 ' : ''}#${t.matchId} (${t.postCount})`;
+      b.textContent = `${t.status === 'LIVE' ? '🔴 ' : ''}R${t.roomId || 1}#${t.matchId} (${t.postCount})`;
       b.addEventListener('click', () => {
         selectedThreadId = t.id;
         fetchThread(t.id);
@@ -278,7 +315,11 @@ const syncedPilots = new Map(); // id -> { x, y, angle, tx, ty, tangle, ... }
 let syncedFlags = null;
 
 function connectSyncStream() {
-  const es = new EventSource('/api/stream');
+  if (sseSource) {
+    try { sseSource.close(); } catch { /* ignore */ }
+  }
+  const es = new EventSource(`/api/stream?room=${currentRoomId}`);
+  sseSource = es;
   es.addEventListener('sync', (ev) => {
     try {
       const data = JSON.parse(ev.data);
