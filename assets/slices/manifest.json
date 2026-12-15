@@ -1,0 +1,128 @@
+{
+  "tank_player_hull": {
+    "file": "tank_player_hull_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 47,
+    "sliceCount": 15
+  },
+  "tank_player_turret": {
+    "file": "tank_player_turret_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 47,
+    "sliceCount": 13
+  },
+  "tank_ally": {
+    "file": "tank_ally_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 47,
+    "sliceCount": 28
+  },
+  "tank_enemy": {
+    "file": "tank_enemy_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 47,
+    "sliceCount": 28
+  },
+  "cmd_ally": {
+    "file": "cmd_ally_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 47,
+    "sliceCount": 35
+  },
+  "cmd_enemy": {
+    "file": "cmd_enemy_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 47,
+    "sliceCount": 35
+  },
+  "heli_ally": {
+    "file": "heli_ally_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 51,
+    "sliceCount": 22
+  },
+  "heli_enemy": {
+    "file": "heli_enemy_slices.png",
+    "sliceWidth": 33,
+    "sliceHeight": 51,
+    "sliceCount": 22
+  },
+  "jet_ally": {
+    "file": "jet_ally_slices.png",
+    "sliceWidth": 52,
+    "sliceHeight": 53,
+    "sliceCount": 18
+  },
+  "jet_enemy": {
+    "file": "jet_enemy_slices.png",
+    "sliceWidth": 52,
+    "sliceHeight": 53,
+    "sliceCount": 18
+  },
+  "bldg_apt": {
+    "file": "bldg_apt_slices.png",
+    "sliceWidth": 30,
+    "sliceHeight": 30,
+    "sliceCount": 26
+  },
+  "bldg_office": {
+    "file": "bldg_office_slices.png",
+    "sliceWidth": 28,
+    "sliceHeight": 28,
+    "sliceCount": 34
+  },
+  "bldg_depot": {
+    "file": "bldg_depot_slices.png",
+    "sliceWidth": 36,
+    "sliceHeight": 28,
+    "sliceCount": 18
+  },
+  "bldg_desert_house": {
+    "file": "bldg_desert_house_slices.png",
+    "sliceWidth": 30,
+    "sliceHeight": 28,
+    "sliceCount": 19
+  },
+  "bldg_desert_tower": {
+    "file": "bldg_desert_tower_slices.png",
+    "sliceWidth": 26,
+    "sliceHeight": 26,
+    "sliceCount": 28
+  },
+  "hq_ally": {
+    "file": "hq_ally_slices.png",
+    "sliceWidth": 40,
+    "sliceHeight": 40,
+    "sliceCount": 26
+  },
+  "supply_ally": {
+    "file": "supply_ally_slices.png",
+    "sliceWidth": 24,
+    "sliceHeight": 38,
+    "sliceCount": 18
+  },
+  "inf_ally": {
+    "file": "inf_ally_slices.png",
+    "sliceWidth": 12,
+    "sliceHeight": 12,
+    "sliceCount": 15
+  },
+  "hq_enemy": {
+    "file": "hq_enemy_slices.png",
+    "sliceWidth": 40,
+    "sliceHeight": 40,
+    "sliceCount": 26
+  },
+  "supply_enemy": {
+    "file": "supply_enemy_slices.png",
+    "sliceWidth": 24,
+    "sliceHeight": 38,
+    "sliceCount": 18
+  },
+  "inf_enemy": {
+    "file": "inf_enemy_slices.png",
+    "sliceWidth": 12,
+    "sliceHeight": 12,
+    "sliceCount": 15
+  }
+}

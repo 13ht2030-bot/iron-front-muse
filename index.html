@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>IRON FRONT: STACKED COMMAND — 疑似3D TPS大規模戦</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%230c1118'/><rect x='7' y='9' width='18' height='14' rx='3' fill='%2338bdf8'/><rect x='14' y='3' width='4' height='11' fill='%23facc15'/></svg>" />
+  <style>
+    :root {
+      --bg: #0c1118;
+      --panel: rgba(14, 21, 31, 0.88);
+      --border: rgba(120, 170, 215, 0.28);
+      --ally: #38bdf8;
+      --enemy: #f87171;
+      --gold: #facc15;
+      --green: #4ade80;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; touch-action: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: var(--bg); color: var(--text);
+      font-family: 'Segoe UI', 'Hiragino Kaku Gothic ProN', 'Meiryo', system-ui, sans-serif;
+    }
+    #gameCanvas {
+      display: block; width: 100vw; height: 100vh;
+      image-rendering: pixelated; image-rendering: crisp-edges;
+      cursor: crosshair;
+    }
+
+    /* HUD */
+    #hud { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+    .hud-top {
+      position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 10px;
+      background: var(--panel); border: 1px solid var(--border);
+      padding: 5px 12px; border-radius: 8px; backdrop-filter: blur(6px);
+      font-size: 12px; font-weight: 700; letter-spacing: 0.04em;
+    }
+    .ticket-box { display: flex; align-items: center; gap: 6px; min-width: 112px; }
+    .ticket-box.ally { color: var(--ally); }
+    .ticket-box.enemy { color: var(--enemy); justify-content: flex-end; }
+    .bar-track { width: 68px; height: 8px; background: rgba(255,255,255,0.12); border-radius: 4px; overflow: hidden; }
+    .bar-fill { height: 100%; transition: width 0.2s; }
+    .sectors { display: flex; gap: 5px; align-items: center; }
+    .sector-pill {
+      width: 22px; height: 22px; border-radius: 5px; display: flex; align-items: center; justify-content: center;
+      font-size: 11px; font-weight: 800; border: 1px solid rgba(255,255,255,0.25);
+      background: rgba(100,116,139,0.45); color: #fff;
+    }
+    .sector-pill.ally { background: rgba(14,165,233,0.75); border-color: #7dd3fc; }
+    .sector-pill.enemy { background: rgba(239,68,68,0.75); border-color: #fca5a5; }
+    #timerBox { color: var(--gold); font-variant-numeric: tabular-nums; min-width: 44px; text-align: center; }
+
+    .hud-stats {
+      position: absolute; top: 8px; left: 8px;
+      background: var(--panel); border: 1px solid var(--border);
+      padding: 6px 10px; border-radius: 8px; font-size: 11px; line-height: 1.45;
+      font-variant-numeric: tabular-nums;
+    }
+    .hud-stats b { color: var(--gold); }
+    .hud-stats .sub { color: var(--muted); font-size: 10px; }
+    .hud-quick-btns {
+      margin-top: 4px; display: flex; gap: 5px; flex-wrap: wrap; pointer-events: auto;
+    }
+    .mini-btn {
+      cursor: pointer; background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.2);
+      color: var(--text); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 5px;
+    }
+    .mini-btn.on { background: rgba(56,189,248,0.26); border-color: var(--ally); color: #e0f2fe; }
+    .mini-btn.pad { background: rgba(74,222,128,0.22); border-color: var(--green); color: #bbf7d0; }
+
+    .hud-minimap-wrap {
+      position: absolute; top: 8px; right: 8px;
+      background: var(--panel); border: 1px solid var(--border);
+      padding: 4px; border-radius: 8px;
+    }
+    #minimapCanvas { display: block; width: 128px; height: 128px; border-radius: 4px; background: #0b121b; }
+
+    .hud-bottom {
+      position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+      display: flex; flex-direction: column; align-items: center; gap: 5px;
+      width: min(470px, 60vw);
+    }
+    .player-panel {
+      width: 100%; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 7px 12px 8px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .player-row { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 700; gap: 8px; }
+    .hp-bar { width: 100%; height: 9px; background: rgba(255,255,255,0.12); border-radius: 5px; overflow: hidden; }
+    .hp-fill { height: 100%; background: linear-gradient(90deg, #22c55e, #4ade80); transition: width 0.1s; }
+    .xp-bar { width: 100%; height: 5px; background: rgba(255,255,255,0.1); border-radius: 3px; overflow: hidden; }
+    .xp-fill { height: 100%; background: linear-gradient(90deg, #eab308, #fde047); transition: width 0.15s; }
+    .modules-row { display: flex; gap: 5px; flex-wrap: wrap; min-height: 19px; align-items: center; }
+    .mod-chip {
+      font-size: 10px; padding: 2px 7px; border-radius: 4px;
+      background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #bae6fd; font-weight: 700; line-height: 1.3;
+    }
+    .mod-chip.syn { background: rgba(250, 204, 21, 0.22); border-color: rgba(250, 204, 21, 0.7); color: #fef08a; }
+
+    #eventFeed {
+      position: absolute; top: 56px; left: 50%; transform: translateX(-50%);
+      display: flex; flex-direction: column; align-items: center; gap: 4px;
+      pointer-events: none; width: min(520px, 82vw);
+    }
+    .event-banner {
+      background: rgba(15, 23, 42, 0.92); border-left: 4px solid var(--gold);
+      padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 800;
+      box-shadow: 0 4px 16px rgba(0,0,0,0.45); letter-spacing: 0.03em;
+      animation: fadeSlide 0.25s ease-out;
+    }
+    .event-banner.ally { border-left-color: var(--ally); color: #e0f2fe; }
+    .event-banner.enemy { border-left-color: var(--enemy); color: #fee2e2; }
+    @keyframes fadeSlide { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
+
+    .controls-hint {
+      position: absolute; bottom: 5px; left: 50%; transform: translateX(-50%);
+      white-space: nowrap; max-width: 96vw; overflow: hidden; text-overflow: ellipsis;
+      font-size: 10px; color: var(--muted); background: rgba(10,15,22,0.78);
+      padding: 3px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08);
+    }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 30;
+      background: rgba(6, 10, 16, 0.8); backdrop-filter: blur(5px);
+      display: flex; align-items: center; justify-content: center; padding: 12px;
+    }
+    .modal-backdrop.hidden { display: none; }
+    .modal-card {
+      width: min(720px, 96vw); max-height: 92vh; overflow-y: auto;
+      background: linear-gradient(180deg, #131d2b 0%, #0d141e 100%);
+      border: 1px solid rgba(125, 211, 252, 0.35); border-radius: 14px;
+      padding: 18px 22px; box-shadow: 0 20px 60px rgba(0,0,0,0.65);
+      pointer-events: auto;
+    }
+    .modal-title {
+      margin: 0 0 4px; font-size: 20px; font-weight: 900; letter-spacing: 0.05em;
+      color: #f8fafc; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .badge {
+      font-size: 10px; padding: 3px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.2); border: 1px solid var(--ally); color: #7dd3fc;
+      text-transform: uppercase;
+    }
+    .badge.gold { background: rgba(250,204,21,0.18); border-color: var(--gold); color: #fef08a; }
+    .modal-sub { margin: 0 0 12px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+    .brief-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+      gap: 8px; margin-bottom: 12px;
+    }
+    .brief-box {
+      background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 8px; padding: 9px 11px;
+    }
+    .brief-label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+    .brief-val { font-size: 14px; font-weight: 800; color: var(--gold); margin-top: 2px; }
+    .brief-desc { font-size: 11px; color: #cbd5e1; margin-top: 3px; line-height: 1.38; }
+
+    .selector-row {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 8px; margin-bottom: 10px;
+      background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08);
+      padding: 8px 10px; border-radius: 8px;
+    }
+    .pill-group { display: flex; gap: 6px; flex-wrap: wrap; }
+    .sel-pill {
+      cursor: pointer; border: 1px solid rgba(255,255,255,0.2);
+      background: rgba(255,255,255,0.06); color: #cbd5e1;
+      padding: 5px 10px; border-radius: 6px; font-size: 11px; font-weight: 800;
+    }
+    .sel-pill.active { background: rgba(56,189,248,0.28); border-color: var(--ally); color: #fff; }
+    .sel-pill:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    .tip-list {
+      background: rgba(56, 189, 248, 0.07); border: 1px solid rgba(56, 189, 248, 0.2);
+      border-radius: 8px; padding: 9px 12px; font-size: 11px; line-height: 1.55; margin-bottom: 14px;
+    }
+    .btn-row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+    .btn {
+      pointer-events: auto; cursor: pointer; border: none; border-radius: 8px;
+      padding: 10px 18px; font-size: 13px; font-weight: 800; letter-spacing: 0.04em;
+      transition: transform 0.1s, filter 0.15s;
+    }
+    .btn:hover { filter: brightness(1.12); transform: translateY(-1px); }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary { background: linear-gradient(135deg, #0284c7, #38bdf8); color: #04131d; }
+    .btn-gold { background: linear-gradient(135deg, #ca8a04, #facc15); color: #1c1302; }
+    .btn-secondary { background: rgba(255,255,255,0.1); color: #e2e8f0; border: 1px solid rgba(255,255,255,0.2); }
+
+    /* Level up & Garage cards */
+    .upgrade-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; margin-top: 10px; }
+    .garage-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; margin-bottom: 14px; }
+    @media (max-width: 640px) {
+      .upgrade-grid, .garage-grid { grid-template-columns: 1fr; }
+    }
+    .upgrade-card {
+      pointer-events: auto; cursor: pointer; text-align: left;
+      background: rgba(20, 31, 46, 0.95); border: 1px solid rgba(148, 163, 184, 0.3);
+      border-radius: 10px; padding: 11px; color: var(--text);
+      transition: border-color 0.15s, transform 0.12s, background 0.15s;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .upgrade-card:hover, .upgrade-card.selected { border-color: var(--gold); background: rgba(30, 46, 68, 0.98); }
+    .upgrade-card.selected { box-shadow: 0 0 0 1px var(--gold); }
+    .upgrade-cat { font-size: 10px; font-weight: 800; color: var(--ally); letter-spacing: 0.08em; }
+    .upgrade-name { font-size: 14px; font-weight: 900; color: #fff; }
+    .upgrade-desc { font-size: 11px; color: #cbd5e1; line-height: 1.4; flex: 1; }
+    .upgrade-syn {
+      font-size: 10px; padding: 3px 6px; border-radius: 4px;
+      background: rgba(250, 204, 21, 0.16); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.4);
+    }
+
+    /* Mobile Touch Controls */
+    #touchControls { display: none; position: fixed; inset: 0; pointer-events: none; z-index: 15; }
+    #touchControls.active { display: block; }
+    .stick-zone {
+      position: absolute; bottom: 26px; width: 126px; height: 126px; border-radius: 50%;
+      background: rgba(15,23,42,0.42); border: 2px solid rgba(148,163,184,0.38);
+      pointer-events: auto; backdrop-filter: blur(2px);
+    }
+    .stick-label {
+      position: absolute; top: -18px; left: 50%; transform: translateX(-50%);
+      font-size: 9px; font-weight: 800; color: rgba(226,232,240,0.75); white-space: nowrap;
+      letter-spacing: 0.08em;
+    }
+    #moveStick { left: max(18px, env(safe-area-inset-left)); }
+    #aimStick { right: max(18px, env(safe-area-inset-right)); }
+    .stick-knob {
+      position: absolute; left: 50%; top: 50%; width: 48px; height: 48px;
+      margin: -24px 0 0 -24px; border-radius: 50%;
+      background: rgba(56, 189, 248, 0.7); border: 2px solid #e0f2fe;
+    }
+    #boostTouchBtn {
+      position: absolute; right: 158px; bottom: 32px; width: 64px; height: 64px; border-radius: 50%;
+      background: rgba(250, 204, 21, 0.28); border: 2px solid var(--gold); color: #fef08a;
+      font-weight: 900; font-size: 11px; pointer-events: auto;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #fireTouchBtn {
+      position: absolute; right: 158px; bottom: 108px; width: 64px; height: 64px; border-radius: 50%;
+      background: rgba(239, 68, 68, 0.34); border: 2px solid var(--enemy); color: #fee2e2;
+      font-weight: 900; font-size: 11px; pointer-events: auto;
+      display: flex; align-items: center; justify-content: center;
+    }
+
+    /* Mobile / Compact Landscape HUD Adjustments */
+    @media (max-width: 900px) {
+      .hud-stats { font-size: 10px; padding: 4px 7px; }
+      #minimapCanvas { width: 92px; height: 92px; }
+      .hud-bottom { width: min(320px, 44vw); bottom: 16px; }
+      .controls-hint { display: none; }
+      .bar-track { width: 42px; }
+      .ticket-box { min-width: 78px; font-size: 11px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+
+  <div id="hud">
+    <div class="hud-top">
+      <div class="ticket-box ally">
+        <span>ALLY</span>
+        <div class="bar-track"><div id="allyTicketBar" class="bar-fill" style="width:100%;background:var(--ally)"></div></div>
+        <span id="allyTicketNum">900</span>
+      </div>
+      <div class="sectors">
+        <div id="sec0" class="sector-pill">A</div>
+        <div id="sec1" class="sector-pill">B</div>
+        <div id="sec2" class="sector-pill">C</div>
+      </div>
+      <div id="timerBox">00:00</div>
+      <div class="ticket-box enemy">
+        <span id="enemyTicketNum">900</span>
+        <div class="bar-track"><div id="enemyTicketBar" class="bar-fill" style="width:100%;background:var(--enemy)"></div></div>
+        <span>ENEMY</span>
+      </div>
+    </div>
+
+    <div class="hud-stats">
+      <div>FPS: <b id="fpsNum">--</b> | UNITS: <b id="unitNum">0</b> (A:<span id="allyCount">0</span> / E:<span id="enemyCount">0</span>)</div>
+      <div>CMD: <span style="color:var(--ally)" id="allyCmdCount">0</span>v<span style="color:var(--enemy)" id="enemyCmdCount">0</span> | SUP: <span style="color:var(--green)" id="supCount">0</span> | ROUT: <b id="routCount">0</b></div>
+      <div class="sub" id="envStatus">URBAN | CLEAR | THREAT 1</div>
+      <div class="hud-quick-btns">
+        <button id="touchToggleBtn" class="mini-btn">📱 TOUCH</button>
+        <button id="muteToggleBtn" class="mini-btn on">🔊 SFX</button>
+        <span id="padBadge" class="mini-btn" style="display:none">🎮 PAD</span>
+      </div>
+    </div>
+
+    <div class="hud-minimap-wrap">
+      <canvas id="minimapCanvas" width="128" height="128"></canvas>
+    </div>
+
+    <div id="eventFeed"></div>
+
+    <div class="hud-bottom">
+      <div class="player-panel">
+        <div class="player-row">
+          <span id="playerStatusText">IRON WEDGE LV.1 — HP 340/340</span>
+          <span id="boostStatusText" style="color:var(--gold)">BOOST READY</span>
+        </div>
+        <div class="hp-bar"><div id="playerHpBar" class="hp-fill" style="width:100%"></div></div>
+        <div class="xp-bar"><div id="playerXpBar" class="xp-fill" style="width:0%"></div></div>
+        <div id="modulesRow" class="modules-row"></div>
+      </div>
+    </div>
+
+    <div class="controls-hint">
+      PC: WASD走行 / マウス照準＆射撃 / SPACEブースト | PAD: 左スティック走行 / 右スティック照準 / RT射撃 / LTブースト | スマホ: 画面タッチ操作
+    </div>
+  </div>
+
+  <!-- Mobile Touch Controls -->
+  <div id="touchControls">
+    <div id="moveStick" class="stick-zone"><div class="stick-label">MOVE / STEER</div><div class="stick-knob"></div></div>
+    <div id="fireTouchBtn">FIRE</div>
+    <div id="boostTouchBtn">BOOST</div>
+    <div id="aimStick" class="stick-zone"><div class="stick-label">AIM &amp; FIRE</div><div class="stick-knob" style="background:rgba(248,113,113,0.72)"></div></div>
+  </div>
+
+  <!-- Pre-Sortie Briefing Modal -->
+  <div id="briefingModal" class="modal-backdrop">
+    <div class="modal-card">
+      <h1 class="modal-title">
+        IRON FRONT: STACKED COMMAND
+        <span class="badge">STEP 2</span>
+        <span class="badge gold" id="briefMedalsBadge">🏅 0 MEDALS</span>
+      </h1>
+      <p class="modal-sub">220体以上が自律交戦するスプライトスタッキング疑似3D・TPS大規模戦。PC / スマホタッチ / ゲームパッド完全対応。</p>
+
+      <div class="selector-row">
+        <div>
+          <div class="brief-label">戦場マップ (MAP)</div>
+          <div class="pill-group" id="mapPills" style="margin-top:4px">
+            <button class="sel-pill" data-map="RANDOM">ランダム</button>
+            <button class="sel-pill" data-map="URBAN">市街戦 URBAN</button>
+            <button class="sel-pill" data-map="DESERT">砂漠戦 DESERT</button>
+          </div>
+        </div>
+        <div>
+          <div class="brief-label">脅威度 (THREAT LEVEL)</div>
+          <div class="pill-group" id="threatPills" style="margin-top:4px"></div>
+        </div>
+      </div>
+
+      <div class="brief-grid">
+        <div class="brief-box">
+          <div class="brief-label">OPERATION / CHASSIS</div>
+          <div class="brief-val" id="briefSeed">#0000</div>
+          <div class="brief-desc" id="briefChassisDesc">車体: IRON WEDGE</div>
+        </div>
+        <div class="brief-box">
+          <div class="brief-label">WEATHER</div>
+          <div class="brief-val" id="briefWeather">CLEAR</div>
+          <div class="brief-desc" id="briefWeatherDesc"></div>
+        </div>
+        <div class="brief-box">
+          <div class="brief-label">DIRECTIVE</div>
+          <div class="brief-val" id="briefDirective">STANDARD</div>
+          <div class="brief-desc" id="briefDirectiveDesc"></div>
+        </div>
+      </div>
+
+      <div class="tip-list">
+        <b>指揮網 × 士気連鎖：</b>黄色リングの<b>敵指揮戦車</b>を撃破すると無線断線で敵大軍が一斉潰走（ROUT）！<br/>
+        <b>補給線 × 破壊地形：</b>後方から走る<b>補給トラック</b>を撃破すると誘爆＆敵前線が弾切れ（LOW AMMO）に！建物を崩して瓦礫で敵補給路を塞ぐことも可能。
+      </div>
+
+      <div class="btn-row">
+        <a href="/lounge.html" class="btn btn-secondary" style="text-decoration:none;border-color:#4ade80;color:#bbf7d0;">🤖 Muse 2ch AI対戦ラウンジ</a>
+        <button id="openGarageBtn" class="btn btn-gold">ガレージ / 強化 (GARAGE)</button>
+        <button id="rerollBtn" class="btn btn-secondary">戦場再生成 (REROLL)</button>
+        <button id="deployBtn" class="btn btn-primary">出撃する (DEPLOY / PAD A)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Meta-Progression Garage Modal -->
+  <div id="garageModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2 class="modal-title" style="color:var(--gold)">
+        ARMORED GARAGE — メタ進行・車体換装
+        <span class="badge gold" id="garageMedalsBadge">🏅 0 MEDALS</span>
+      </h2>
+      <p class="modal-sub">勝敗に関わらず獲得できる戦功メダルで、新車体アンロックや永続ドクトリン強化ができます（自動セーブ）。</p>
+      <div class="brief-label" style="margin-bottom:6px">出撃車体 (CHASSIS)</div>
+      <div id="chassisGrid" class="garage-grid"></div>
+      <div class="brief-label" style="margin-bottom:6px">永続ドクトリン (PERMANENT DOCTRINES)</div>
+      <div id="doctrineGrid" class="garage-grid"></div>
+      <div class="btn-row">
+        <button id="closeGarageBtn" class="btn btn-primary">ブリーフィングへ戻る</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Level Up 3-Choice Modal -->
+  <div id="upgradeModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2 class="modal-title" style="color:var(--gold)">TACTICAL LEVEL UP! <span class="badge" id="upgradeLvBadge">LV.2</span></h2>
+      <p class="modal-sub">戦術モジュールを1つ選択（キー 1/2/3 または パッド X/Y/B でも即選択可）。</p>
+      <div id="upgradeGrid" class="upgrade-grid"></div>
+    </div>
+  </div>
+
+  <!-- Victory / Defeat Modal -->
+  <div id="resultModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2 class="modal-title" id="resultTitle">OPERATION COMPLETE</h2>
+      <p class="modal-sub" id="resultSub"></p>
+      <div class="brief-grid" id="resultStats"></div>
+      <div class="btn-row">
+        <button id="resultGarageBtn" class="btn btn-gold">ガレージで強化する</button>
+        <button id="replayBtn" class="btn btn-primary">次の戦場へ出撃 (PAD A)</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>

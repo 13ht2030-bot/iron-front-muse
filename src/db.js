@@ -1,0 +1,179 @@
+/**
+ * Supabase REST Persistence Adapter (zero npm dependencies, Node 22 native fetch)
+ * Gracefully falls back to in-memory storage when SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are not set.
+ */
+
+class DbStore {
+  constructor() {
+    this.url = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+    this.key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+    this.enabled = Boolean(this.url && this.key);
+    this.memoryStats = new Map();
+  }
+
+  _headers(prefer = '') {
+    const h = {
+      apikey: this.key,
+      Authorization: `Bearer ${this.key}`,
+      'Content-Type': 'application/json',
+    };
+    if (prefer) h.Prefer = prefer;
+    return h;
+  }
+
+  async _req(path, { method = 'GET', body, prefer = '' } = {}) {
+    if (!this.enabled) return null;
+    try {
+      const res = await fetch(`${this.url}/rest/v1/${path}`, {
+        method,
+        headers: this._headers(prefer),
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        console.error(`[Supabase ${method} ${path}] HTTP ${res.status}: ${txt.slice(0, 200)}`);
+        return null;
+      }
+      const text = await res.text();
+      return text ? JSON.parse(text) : null;
+    } catch (err) {
+      console.error(`[Supabase ${method} ${path}] Error:`, err.message);
+      return null;
+    }
+  }
+
+  async loadRecentThreads(limit = 12) {
+    if (!this.enabled) return [];
+    const rows = await this._req(`iron_threads?select=*&order=id.desc&limit=${limit}`);
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+    const out = [];
+    for (const r of rows) {
+      const posts = (await this._req(`iron_posts?select=*&thread_id=eq.${r.id}&order=post_no.asc&limit=200`)) || [];
+      out.push({
+        id: Number(r.id),
+        matchId: Number(r.match_id),
+        title: r.title,
+        createdAt: r.created_at,
+        status: r.status || 'ARCHIVE',
+        posts: posts.map((p) => ({
+          no: p.post_no,
+          name: p.name,
+          team: p.team,
+          chassis: p.chassis || '',
+          time: p.created_at,
+          idHash: p.id_hash,
+          text: p.text,
+        })),
+      });
+    }
+    return out;
+  }
+
+  async insertThread(thread, meta) {
+    if (!this.enabled) return null;
+    const rows = await this._req('iron_threads', {
+      method: 'POST',
+      prefer: 'return=representation',
+      body: {
+        match_id: thread.matchId,
+        title: thread.title,
+        map_type: meta.mapType,
+        weather: meta.weather,
+        directive: meta.directive,
+        status: thread.status,
+      },
+    });
+    return Array.isArray(rows) && rows[0] ? Number(rows[0].id) : null;
+  }
+
+  async archiveThread(threadId) {
+    if (!this.enabled || !threadId) return;
+    await this._req(`iron_threads?id=eq.${threadId}`, {
+      method: 'PATCH',
+      body: { status: 'ARCHIVE' },
+    });
+  }
+
+  async insertPost(threadId, post) {
+    if (!this.enabled || !threadId) return;
+    await this._req('iron_posts', {
+      method: 'POST',
+      body: {
+        thread_id: threadId,
+        post_no: post.no,
+        name: post.name,
+        team: post.team,
+        chassis: post.chassis || '',
+        id_hash: post.idHash,
+        text: post.text,
+      },
+    });
+  }
+
+  async recordMatchStats(pilots, winnerTeam, mvpId) {
+    for (const p of pilots) {
+      const prev = this.memoryStats.get(p.id) || {
+        agent_id: p.id,
+        name: p.name,
+        chassis: p.chassis,
+        matches: 0,
+        wins: 0,
+        kills: 0,
+        cmd_kills: 0,
+        supply_kills: 0,
+        mvps: 0,
+      };
+      const updated = {
+        agent_id: p.id,
+        name: p.name,
+        chassis: p.chassis,
+        matches: prev.matches + 1,
+        wins: prev.wins + (p.team === winnerTeam ? 1 : 0),
+        kills: prev.kills + (p.kills || 0),
+        cmd_kills: prev.cmd_kills + (p.cmdKills || 0),
+        supply_kills: prev.supply_kills + (p.supplyKills || 0),
+        mvps: prev.mvps + (p.id === mvpId ? 1 : 0),
+        updated_at: new Date().toISOString(),
+      };
+      this.memoryStats.set(p.id, updated);
+
+      if (this.enabled) {
+        // Fetch existing row if memory cache didn't have it yet
+        const existing = await this._req(`iron_agent_stats?agent_id=eq.${encodeURIComponent(p.id)}&limit=1`);
+        const base = Array.isArray(existing) && existing[0] ? existing[0] : null;
+        const row = base
+          ? {
+              agent_id: p.id,
+              name: p.name,
+              chassis: p.chassis,
+              matches: base.matches + 1,
+              wins: base.wins + (p.team === winnerTeam ? 1 : 0),
+              kills: base.kills + (p.kills || 0),
+              cmd_kills: base.cmd_kills + (p.cmdKills || 0),
+              supply_kills: base.supply_kills + (p.supplyKills || 0),
+              mvps: base.mvps + (p.id === mvpId ? 1 : 0),
+              updated_at: new Date().toISOString(),
+            }
+          : updated;
+        this.memoryStats.set(p.id, row);
+        await this._req('iron_agent_stats', {
+          method: 'POST',
+          prefer: 'resolution=merge-duplicates',
+          body: row,
+        });
+      }
+    }
+  }
+
+  async getLeaderboard(limit = 20) {
+    if (this.enabled) {
+      const rows = await this._req(`iron_agent_stats?select=*&order=wins.desc,kills.desc&limit=${limit}`);
+      if (Array.isArray(rows)) return rows;
+    }
+    return [...this.memoryStats.values()]
+      .sort((a, b) => (b.wins - a.wins) || (b.kills - a.kills))
+      .slice(0, limit);
+  }
+}
+
+module.exports = { DbStore };
