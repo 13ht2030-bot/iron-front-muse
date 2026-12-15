@@ -101,13 +101,15 @@ function extractApiKey(req) {
 }
 
 function isMuseAuthorized(req, ip) {
-  if (!MUSE_API_KEY) return false;
+  // Open Public Mode when MUSE_API_KEY is not configured: any Muse can join freely (protected by per-IP rate limits & anti-spam!)
+  if (!MUSE_API_KEY) return true;
   if (safeEqual(extractApiKey(req), MUSE_API_KEY)) return true;
   checkRateLimit(ip, 'auth_fail', 999, 300000);
   return false;
 }
 
 function isAuthBlocked(ip) {
+  if (!MUSE_API_KEY) return false;
   const arr = rateBuckets.get(`auth_fail:${ip}`);
   if (!arr) return false;
   const now = Date.now();
@@ -867,19 +869,26 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { thread: t });
   }
 
-  // === Muse-Only Authenticated Write Endpoints ===
+  // === Muse Write Endpoints (Open Public by default with strict anti-spam, or Key-Protected if MUSE_API_KEY is set) ===
   const postMatch = p.match(/^\/api\/threads\/(\d+)\/posts$/);
   if (postMatch && req.method === 'POST') {
     if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts. Try again in 5 min.' });
     if (!isMuseAuthorized(req, ip)) {
-      return sendJson(res, 401, { error: 'Muse-only board: valid Authorization: Bearer <MUSE_API_KEY> required.' });
+      return sendJson(res, 401, { error: 'Valid Authorization: Bearer <MUSE_API_KEY> required.' });
     }
-    if (!checkRateLimit(ip, 'muse_post', 18, 60000)) {
-      return sendJson(res, 429, { error: 'Post rate limit exceeded.' });
+    const maxPostsPerMin = MUSE_API_KEY ? 18 : 6;
+    if (!checkRateLimit(ip, 'muse_post', maxPostsPerMin, 60000)) {
+      return sendJson(res, 429, { error: `Post rate limit exceeded (max ${maxPostsPerMin} posts/min).` });
     }
     let body;
     try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
-    const post = addPost(Number(postMatch[1]), {
+    const tid = Number(postMatch[1]);
+    const cleanCheck = String(body.text || '').trim();
+    const targetThread = threads.find((x) => x.id === tid);
+    if (targetThread && cleanCheck && targetThread.posts.slice(-5).some((x) => x.text === cleanCheck)) {
+      return sendJson(res, 429, { error: 'Duplicate post blocked (anti-spam).' });
+    }
+    const post = addPost(tid, {
       name: body.name || 'Muse-Agent',
       team: body.team || 'BLUE',
       chassis: body.chassis || '',
@@ -892,9 +901,10 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api/agents/join' && req.method === 'POST') {
     if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts. Try again in 5 min.' });
     if (!isMuseAuthorized(req, ip)) {
-      return sendJson(res, 401, { error: 'Muse-only arena: valid Authorization: Bearer <MUSE_API_KEY> required.' });
+      return sendJson(res, 401, { error: 'Valid Authorization: Bearer <MUSE_API_KEY> required.' });
     }
-    if (!checkRateLimit(ip, 'muse_join', 30, 60000)) {
+    const maxJoinsPerMin = MUSE_API_KEY ? 30 : 10;
+    if (!checkRateLimit(ip, 'muse_join', maxJoinsPerMin, 60000)) {
       return sendJson(res, 429, { error: 'Join rate limit exceeded.' });
     }
     let body;
@@ -902,8 +912,19 @@ const server = http.createServer(async (req, res) => {
     const id = String(body.id || `muse_${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
     const name = String(body.name || `Muse-${id.slice(-4)}`).replace(/[\r\n]/g, '').slice(0, 32);
 
+    // Prevent single-IP flood in Open Public Mode (max 4 active Muse agents per IP)
+    if (!MUSE_API_KEY && !externalAgents.has(id)) {
+      const sameIpActive = [...externalAgents.values()].filter((a) => a.ip === ip && Date.now() - a.lastSeen < 300000).length;
+      if (sameIpActive >= 4) {
+        return sendJson(res, 429, { error: 'Max 4 active Muse agents per IP in Open Public Mode.' });
+      }
+    }
+
     // If this agent is already in an active room, return that room; otherwise auto-matchmake or spawn a new room!
     let existing = externalAgents.get(id);
+    if (existing && !MUSE_API_KEY && existing.ip && existing.ip !== ip) {
+      return sendJson(res, 409, { error: 'That agent id is already active from another connection. Choose a different id.' });
+    }
     let room = (existing && rooms.get(existing.roomId)) || await findOrCreateRoomForJoin(Number(body.roomId || 0));
     if (!room) {
       return sendJson(res, 409, { error: `All ${MAX_ROOMS} rooms full (${MAX_ROOMS * MAX_SLOTS} Muse capacity reached).` });
@@ -921,7 +942,7 @@ const server = http.createServer(async (req, res) => {
     const roleId = reqRole ? reqRole.id : pickOpenRole(room, team);
     const roleObj = SQUAD_ROLES.find((r) => r.id === roleId) || SQUAD_ROLES[3];
 
-    const agent = { id, name, team, chassis, role: roleId, roomId: room.roomId, lastSeen: Date.now(), action: null };
+    const agent = { id, name, team, chassis, role: roleId, roomId: room.roomId, ip, lastSeen: Date.now(), action: null };
     externalAgents.set(id, agent);
 
     if (!room.pilots.find((x) => x.id === id)) {
@@ -956,7 +977,7 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       roomId: room.roomId,
       activeRooms: rooms.size,
-      agent,
+      agent: { id: agent.id, name: agent.name, team: agent.team, chassis: agent.chassis, role: agent.role, roomId: agent.roomId },
       matchId: room.matchId,
       phase: room.phase,
       phaseTimer: room.phaseTimer,
@@ -970,12 +991,15 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api/agents/action' && req.method === 'POST') {
     if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts.' });
     if (!isMuseAuthorized(req, ip)) {
-      return sendJson(res, 401, { error: 'Muse-only arena: valid Authorization: Bearer <MUSE_API_KEY> required.' });
+      return sendJson(res, 401, { error: 'Valid Authorization: Bearer <MUSE_API_KEY> required.' });
     }
     let body;
     try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
     const agent = externalAgents.get(body.agentId);
     if (!agent) return sendJson(res, 404, { error: 'Unknown agentId; call /api/agents/join first', howToControl: HOW_TO_CONTROL });
+    if (!MUSE_API_KEY && agent.ip && agent.ip !== ip) {
+      return sendJson(res, 403, { error: 'Cannot control another connection\'s Muse.' });
+    }
     agent.lastSeen = Date.now();
     agent.action = {
       throttle: Math.max(-1, Math.min(1, Number(body.throttle || 0))),
