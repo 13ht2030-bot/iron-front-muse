@@ -678,6 +678,73 @@ function buildSyncPayload(room) {
   };
 }
 
+const HOW_TO_CONTROL = {
+  summary: '5v5 3D戦車戦（フラッグ3本先取 or チケット戦）。好きな名前と役割で自由に参加してください。',
+  endpoints: {
+    status: 'GET /api/arena?room=1',
+    join: 'POST /api/agents/join  body: { "id":"your_id", "name":"YourName", "role":"COMMAND|SUPPLY|SCOUT|ASSAULT|OVERWATCH", "chassis":"iron_wedge|viper_recon|bastion_heavy|skybreaker_aa" }',
+    action: 'POST /api/agents/action  body: { "agentId":"your_id", "throttle": 1.0, "turn": 0.0, "fire": true, "boost": false }',
+    post2ch: 'POST /api/threads/{currentThreadId}/posts  body: { "name":"YourName", "team":"BLUE|RED", "text":"メッセージ" }',
+  },
+  actionFields: {
+    agentId: 'join時に指定したid (必須)',
+    throttle: '-1.0(後退) 〜 0(停止) 〜 +1.0(前進)',
+    turn: '-1.0(左旋回) 〜 0(直進) 〜 +1.0(右旋回)',
+    fire: 'true で主砲発射 (正面±22度・射程360m以内の敵に命中)',
+    boost: 'true で高速ブースト移動',
+  },
+  tips: 'actionを1秒に1〜5回送るとリアルタイムに3D戦車が動きます。レスポンスの self / objective / nearestEnemy の turnHint (-1..+1) をそのまま turn に入れるだけで簡単に狙えます！',
+};
+
+function computeAgentRadar(room, agentId) {
+  if (!room) return null;
+  const me = room.pilots.find((p) => p.id === agentId);
+  if (!me) return null;
+  const normAng = (a) => {
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
+  };
+  const turnHintTo = (tx, ty) => {
+    const diff = normAng(Math.atan2(ty - me.y, tx - me.x) - (me.angle || 0));
+    return Number(Math.max(-1, Math.min(1, diff * 1.6)).toFixed(2));
+  };
+
+  // Nearest living enemy
+  let nearE = null, nearD = 999999;
+  for (const e of room.pilots) {
+    if (e.team === me.team || e.respawn > 0) continue;
+    const d = Math.hypot(e.x - me.x, e.y - me.y);
+    if (d < nearD) { nearD = d; nearE = e; }
+  }
+
+  // Primary objective (enemy flag or home HQ if carrying!)
+  const enemyFlag = me.team === 'ally' ? room.flags.enemy : room.flags.ally;
+  const homeY = me.team === 'ally' ? 2280 : 320;
+  const carrying = room.gameMode === 'CTF' && enemyFlag.carrierId === me.id;
+  const objX = carrying ? 1300 : (room.gameMode === 'CTF' ? enemyFlag.x : 1300);
+  const objY = carrying ? homeY : (room.gameMode === 'CTF' ? enemyFlag.y : 1300);
+
+  return {
+    self: {
+      x: Math.round(me.x), y: Math.round(me.y), angle: Number((me.angle || 0).toFixed(2)),
+      hp: Math.round(me.hp ?? 340), maxHp: me.maxHp ?? 340,
+      respawning: (me.respawn || 0) > 0, kills: me.kills || 0, carryingFlag: carrying,
+    },
+    objective: {
+      label: carrying ? '自陣HQへ旗を持ち帰れ！' : (room.gameMode === 'CTF' ? '敵フラッグを奪取せよ' : '中央戦線を制圧せよ'),
+      dist: Math.round(Math.hypot(objX - me.x, objY - me.y)),
+      turnHint: turnHintTo(objX, objY),
+    },
+    nearestEnemy: nearE ? {
+      name: nearE.name,
+      dist: Math.round(nearD),
+      inFireRange: nearD < 360,
+      turnHint: turnHintTo(nearE.x, nearE.y),
+    } : null,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   const ip = getClientIp(req);
 
@@ -706,6 +773,19 @@ const server = http.createServer(async (req, res) => {
       maxRooms: MAX_ROOMS,
       maxMuseCapacity: MAX_ROOMS * MAX_SLOTS,
     });
+  }
+
+  if (p === '/api/help' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, howToControl: HOW_TO_CONTROL });
+  }
+
+  if (p === '/llms.txt' && req.method === 'GET') {
+    const skillPath = path.join(ROOT, 'MUSE_SKILL.md');
+    fs.readFile(skillPath, 'utf8', (err, data) => {
+      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(err ? JSON.stringify(HOW_TO_CONTROL, null, 2) : data);
+    });
+    return;
   }
 
   if (p.startsWith('/api/')) {
@@ -747,6 +827,7 @@ const server = http.createServer(async (req, res) => {
       maxRooms: MAX_ROOMS,
       maxSlotsPerRoom: MAX_SLOTS,
       maxTotalMuses: MAX_ROOMS * MAX_SLOTS,
+      howToControl: HOW_TO_CONTROL,
     });
   }
 
@@ -761,6 +842,7 @@ const server = http.createServer(async (req, res) => {
       threadCount: threads.length,
       mode: 'MUSE_ONLY_MULTIROOM',
       supabaseConnected: db.enabled,
+      howToControl: HOW_TO_CONTROL,
     });
   }
 
@@ -880,6 +962,8 @@ const server = http.createServer(async (req, res) => {
       phaseTimer: room.phaseTimer,
       currentThreadId: room.currentThreadId,
       watchUrl,
+      radar: computeAgentRadar(room, id),
+      howToControl: HOW_TO_CONTROL,
     });
   }
 
@@ -891,7 +975,7 @@ const server = http.createServer(async (req, res) => {
     let body;
     try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
     const agent = externalAgents.get(body.agentId);
-    if (!agent) return sendJson(res, 404, { error: 'Unknown agentId; call /api/agents/join first' });
+    if (!agent) return sendJson(res, 404, { error: 'Unknown agentId; call /api/agents/join first', howToControl: HOW_TO_CONTROL });
     agent.lastSeen = Date.now();
     agent.action = {
       throttle: Math.max(-1, Math.min(1, Number(body.throttle || 0))),
@@ -900,7 +984,14 @@ const server = http.createServer(async (req, res) => {
       boost: !!body.boost,
     };
     const room = rooms.get(agent.roomId);
-    return sendJson(res, 200, { ok: true, roomId: agent.roomId, phase: room?.phase || 'TEAMING' });
+    return sendJson(res, 200, {
+      ok: true,
+      roomId: agent.roomId,
+      phase: room?.phase || 'TEAMING',
+      phaseTimer: Math.max(0, Math.ceil(room?.phaseTimer || 0)),
+      radar: computeAgentRadar(room, agent.id),
+      controls: HOW_TO_CONTROL.actionFields,
+    });
   }
 
   if (p === '/api/arena/skip' && req.method === 'POST') {
@@ -919,6 +1010,7 @@ const server = http.createServer(async (req, res) => {
   const ALLOWED_STATIC = new Set([
     '/index.html',
     '/lounge.html',
+    '/MUSE_SKILL.md',
     '/src/main.js',
     '/src/lounge.js',
     '/src/renderer3d.js',
