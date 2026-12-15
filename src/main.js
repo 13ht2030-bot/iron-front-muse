@@ -99,6 +99,18 @@ const el = {
   touchToggleBtn: document.getElementById('touchToggleBtn'),
   muteToggleBtn: document.getElementById('muteToggleBtn'),
   padBadge: document.getElementById('padBadge'),
+  el_unused: null,
+};
+
+// Extra refs for Flag HUD & Mode Rules
+const flagEl = {
+  bar: document.getElementById('flagHudBar'),
+  sectorsWrap: document.getElementById('sectorsWrap'),
+  blue: document.getElementById('blueFlagStatus'),
+  red: document.getElementById('redFlagStatus'),
+  score: document.getElementById('flagScoreBox'),
+  guide: document.getElementById('flagGuideText'),
+  modeRuleBox: document.getElementById('modeRuleBox'),
 };
 
 function resize() {
@@ -129,11 +141,13 @@ el.muteToggleBtn.addEventListener('click', () => {
 });
 
 // Keyboard
+let roofPressedOnce = false;
 window.addEventListener('keydown', (e) => {
+  if (e.code === 'KeyE' && !keys.KeyE) roofPressedOnce = true;
   keys[e.code] = true;
   if (e.code === 'KeyV') {
     liveSliceMode = !liveSliceMode;
-    pushEvent(`描画モード: ${liveSliceMode ? '全ユニット LIVE SLICE' : '段階キャッシュ+自車LIVE (60fps)'}`, 'ally');
+    pushEvent(`描画モード: ${liveSliceMode ? '全ユニット LIVE SLICE' : '段階キャッシュ+自車LIVE (60fps)'}`, 'ally', 1);
   }
   if (e.code === 'KeyM') setTouchMode(!mobileMode);
   if (!el.upgradeModal.classList.contains('hidden')) {
@@ -148,7 +162,7 @@ canvas.addEventListener('mousemove', (e) => { mouse.x = e.clientX; mouse.y = e.c
 canvas.addEventListener('mousedown', (e) => { if (e.button === 0) { sound.unlock(); mouse.down = true; } });
 window.addEventListener('mouseup', () => { mouse.down = false; });
 
-// Touch dual sticks + fire/boost buttons
+// Touch dual sticks + fire/boost/roof buttons
 function setupStick(zoneId, onUpdate, onEnd) {
   const zone = document.getElementById(zoneId);
   const knob = zone.querySelector('.stick-knob');
@@ -200,19 +214,23 @@ setupStick('aimStick', (nx, ny) => {
 
 const bindTouchBtn = (id, key) => {
   const b = document.getElementById(id);
+  if (!b) return;
   b.addEventListener('touchstart', (e) => { e.preventDefault(); sound.unlock(); touchInput[key] = true; }, { passive: false });
   b.addEventListener('touchend', () => { touchInput[key] = false; });
   b.addEventListener('touchcancel', () => { touchInput[key] = false; });
 };
 bindTouchBtn('boostTouchBtn', 'boost');
 bindTouchBtn('fireTouchBtn', 'fireBtn');
+document.getElementById('roofTouchBtn')?.addEventListener('touchstart', (e) => {
+  e.preventDefault(); sound.unlock(); roofPressedOnce = true;
+}, { passive: false });
 
 // === Web Gamepad API Support ===
 window.addEventListener('gamepadconnected', () => {
   padState.connected = true;
   el.padBadge.style.display = 'inline-block';
   el.padBadge.classList.add('pad');
-  pushEvent('🎮 コントローラー接続完了（左スティック走行 / 右スティック照準 / RT射撃 / LTブースト）', 'ally');
+  pushEvent('🎮 コントローラー接続完了（左移動 / 右照準 / RT射撃 / LTブースト / Y屋上）', 'ally', 1);
 });
 window.addEventListener('gamepaddisconnected', () => {
   padState.connected = false;
@@ -257,19 +275,21 @@ function pollGamepad() {
 
   // Handle modal navigation via Gamepad!
   if (!el.briefingModal.classList.contains('hidden')) {
-    if (justPressed(0) || justPressed(9)) document.getElementById('deployBtn').click(); // A or Start
-    else if (justPressed(2)) document.getElementById('rerollBtn').click(); // X = Reroll
-    else if (justPressed(3)) document.getElementById('openGarageBtn').click(); // Y = Garage
+    if (justPressed(0) || justPressed(9)) document.getElementById('deployBtn').click();
+    else if (justPressed(2)) document.getElementById('rerollBtn').click();
+    else if (justPressed(3)) document.getElementById('openGarageBtn').click();
   } else if (!el.upgradeModal.classList.contains('hidden')) {
-    if (justPressed(2)) el.upgradeGrid.children[0]?.click(); // X = Card 1
-    else if (justPressed(3)) el.upgradeGrid.children[1]?.click(); // Y = Card 2
-    else if (justPressed(1)) el.upgradeGrid.children[2]?.click(); // B = Card 3
-    else if (justPressed(0)) el.upgradeGrid.children[0]?.click(); // A = Card 1
+    if (justPressed(2)) el.upgradeGrid.children[0]?.click();
+    else if (justPressed(3)) el.upgradeGrid.children[1]?.click();
+    else if (justPressed(1)) el.upgradeGrid.children[2]?.click();
+    else if (justPressed(0)) el.upgradeGrid.children[0]?.click();
   } else if (!el.resultModal.classList.contains('hidden')) {
     if (justPressed(0) || justPressed(9)) document.getElementById('replayBtn').click();
     else if (justPressed(3)) document.getElementById('resultGarageBtn').click();
   } else if (!el.garageModal.classList.contains('hidden')) {
-    if (justPressed(1)) document.getElementById('closeGarageBtn').click(); // B = Back
+    if (justPressed(1)) document.getElementById('closeGarageBtn').click();
+  } else if (justPressed(3)) {
+    roofPressedOnce = true; // Y button toggles rooftop in-game
   }
 
   padState.prevButtons = gp.buttons.map((b) => !!b.pressed);
@@ -279,22 +299,41 @@ function pollGamepad() {
     throttle: -ly,
     rx,
     ry,
-    fire: btn(7) || btn(5) || btn(0) || Math.hypot(rx, ry) > 0.38, // RT / RB / A / Right stick push
-    boost: btn(6) || btn(4) || btn(1), // LT / LB / B
+    fire: btn(7) || btn(5) || btn(0) || Math.hypot(rx, ry) > 0.38,
+    boost: btn(6) || btn(4) || btn(1),
   };
 }
 
-// === Event Feed ===
-function pushEvent(text, style = 'ally') {
+// === Single Prioritized Alert Banner (never stacks or hides top HUD!) ===
+let activeAlertPriority = 0;
+let activeAlertTimeout = null;
+function pushEvent(text, style = 'ally', priority = 1) {
+  if (priority < activeAlertPriority && el.eventFeed.children.length > 0) return;
+  activeAlertPriority = priority;
+  if (activeAlertTimeout) clearTimeout(activeAlertTimeout);
+  el.eventFeed.innerHTML = '';
   const div = document.createElement('div');
-  div.className = `event-banner ${style}`;
+  div.className = `event-banner ${style} ${priority >= 3 ? 'crit' : ''}`;
   div.textContent = text;
-  el.eventFeed.prepend(div);
-  while (el.eventFeed.children.length > 3) el.eventFeed.lastChild.remove();
-  setTimeout(() => { if (div.parentNode) div.remove(); }, 4600);
+  el.eventFeed.appendChild(div);
+  const duration = priority >= 3 ? 4200 : priority === 2 ? 3200 : 2400;
+  activeAlertTimeout = setTimeout(() => {
+    el.eventFeed.innerHTML = '';
+    activeAlertPriority = 0;
+    activeAlertTimeout = null;
+  }, duration);
 }
 
 // === Briefing & Garage Modals ===
+function updateModeRuleBox() {
+  if (!flagEl.modeRuleBox) return;
+  if (selectedMode === 'CTF') {
+    flagEl.modeRuleBox.innerHTML = '<b>🚩 フラッグ戦 (CTF) ルール：</b>敵陣の赤い旗を奪って自陣HQへ持ち帰ると<b>1点＋チケット120回復＋味方士気大幅UP</b>！先に<b>3本奪取</b>（または相手チケット0）で勝利。旗運搬機を護衛・妨害するのが鍵です。';
+  } else {
+    flagEl.modeRuleBox.innerHTML = '<b>⚔ 制圧戦 (CONQUEST) ルール：</b>中央の拠点 A・B・C を過半数制圧して敵チケットを削り切るか、敵HQを直接破壊すれば勝利！指揮官・補給機を守りつつ拠点を押し上げましょう。';
+  }
+}
+
 function renderBriefingSelectors() {
   el.briefMedalsBadge.textContent = `🏅 ${meta.medals} MEDALS`;
   el.garageMedalsBadge.textContent = `🏅 ${meta.medals} MEDALS`;
@@ -317,6 +356,7 @@ function renderBriefingSelectors() {
     });
     el.threatPills.appendChild(b);
   }
+  updateModeRuleBox();
 }
 
 el.mapPills.querySelectorAll('.sel-pill').forEach((btn) => {
@@ -327,7 +367,7 @@ el.mapPills.querySelectorAll('.sel-pill').forEach((btn) => {
   });
 });
 
-let selectedMode = 'CONQUEST';
+let selectedMode = 'CTF';
 document.getElementById('modePills')?.querySelectorAll('.sel-pill').forEach((btn) => {
   btn.addEventListener('click', () => {
     selectedMode = btn.dataset.mode;
@@ -484,15 +524,17 @@ function showResultModal(winner, stats, elapsed) {
   }
   saveMeta(meta);
 
-  el.resultTitle.textContent = win ? 'VICTORY — 前線制圧完了！' : 'DEFEAT — 戦線崩壊';
+  el.resultTitle.textContent = win ? 'VICTORY — 勝利！' : 'DEFEAT — 敗北';
   el.resultTitle.style.color = win ? '#38bdf8' : '#f87171';
   const mm = String(Math.floor(elapsed / 60)).padStart(2, '0');
   const ss = String(Math.floor(elapsed % 60)).padStart(2, '0');
-  el.resultSub.textContent = `獲得戦功: 🏅 +${earned} MEDALS（累計 ${meta.medals}）| シード #${op.seed} (${op.mapType}) | 経過 ${mm}:${ss}`;
+  const killShare = stats.teamKills > 0 ? Math.round((stats.kills / stats.teamKills) * 100) : 0;
+  const scoreLine = op.gameMode === 'CTF' ? ` | 🚩 ${sim.flagScore.ally} - ${sim.flagScore.enemy}` : '';
+  el.resultSub.textContent = `獲得戦功: 🏅 +${earned} MEDALS（累計 ${meta.medals}）| シード #${op.seed} (${op.mapType})${scoreLine} | 試合時間 ${mm}:${ss}`;
   el.resultStats.innerHTML = `
-    <div class="brief-box"><div class="brief-label">撃破 / 指揮車 / 補給車</div><div class="brief-val">${stats.kills} / ${stats.cmdKills} / ${stats.supplyKills}</div></div>
-    <div class="brief-box"><div class="brief-label">最大同時潰走数</div><div class="brief-val">${stats.maxRoutedAtOnce} 部隊</div></div>
-    <div class="brief-box"><div class="brief-label">建物破壊 / 味方鼓舞</div><div class="brief-val">${stats.buildingsDestroyed} / ${stats.rallies}</div></div>
+    <div class="brief-box"><div class="brief-label">自機撃破 / 寄与率</div><div class="brief-val">${stats.kills} 機 (${killShare}%)</div><div class="brief-desc">総与ダメ: ${stats.damageDealt} / 高所撃破: ${stats.rooftopKills}</div></div>
+    <div class="brief-box"><div class="brief-label">旗奪還 / 旗回収</div><div class="brief-val">🚩 ${stats.flagCaptures} / 🛡 ${stats.flagReturns}</div><div class="brief-desc">指揮官撃破: ${stats.cmdKills} / 補給撃破: ${stats.supplyKills}</div></div>
+    <div class="brief-box"><div class="brief-label">ビル破壊 / 士気立て直し</div><div class="brief-val">🏚 ${stats.buildingsDestroyed} / ★ ${stats.rallies}</div><div class="brief-desc">最大同時潰走: ${stats.maxRoutedAtOnce} 機</div></div>
   `;
   el.resultModal.classList.remove('hidden');
 }
@@ -519,13 +561,19 @@ function addSynChip(label) {
   el.modulesRow.appendChild(chip);
 }
 
-document.getElementById('rerollBtn').addEventListener('click', () => prepareBriefing());
-document.getElementById('deployBtn').addEventListener('click', () => {
+function startSortie() {
   sound.unlock();
   el.briefingModal.classList.add('hidden');
   paused = false;
-  pushEvent(`作戦開始 #${op.seed} (${op.mapType}) — 敵指揮車＆敵補給トラックを叩いて戦線を崩せ！`, 'ally');
-});
+  const msg = op.gameMode === 'CTF'
+    ? `🚩 フラッグ戦開始！敵陣の赤い旗を3本持ち帰れ！（Eキーでビル屋上へ展開可）`
+    : `⚔ 制圧戦開始！拠点A/B/Cを制圧し、敵指揮官＆補給機を叩け！`;
+  pushEvent(msg, 'ally', 2);
+}
+
+document.getElementById('rerollBtn').addEventListener('click', () => prepareBriefing());
+document.getElementById('deployBtn').addEventListener('click', startSortie);
+document.getElementById('deployBtnTop')?.addEventListener('click', startSortie);
 document.getElementById('replayBtn').addEventListener('click', () => prepareBriefing());
 
 // === True Behind-the-Tank 3D Perspective TPS Camera & Fast Mode-7 Ground Buffer ===
@@ -852,7 +900,7 @@ function render() {
   }
 
   if (sim.player.alive) {
-    const pp = project3D(sim.player.x, sim.player.y, 0, tp);
+    const pp = project3D(sim.player.x, sim.player.y, sim.player.alt * 1.45, tp);
     if (pp) drawList.push({ kind: 'player', obj: sim.player, p: pp, depth: pp.forward });
   }
 
@@ -861,8 +909,7 @@ function render() {
 
   // 5. Render Perspective Sprite Stacks!
   ctx.imageSmoothingEnabled = false;
-  const spriteFactor = 0.31; // Tuned for crisp hi-bit 28-slice voxel models
-  let minorTextCount = 0;    // Cap routine text draws per frame to keep 55-60fps in dense crowds
+  const spriteFactor = 0.31;
 
   for (let i = 0; i < drawList.length; i++) {
     const item = drawList[i];
@@ -880,6 +927,24 @@ function render() {
         stackEngine.drawStackLive(ctx, b.key, sx, sy, turn, sc, Math.max(2, Math.ceil(asset.count * hpRatio)));
       } else {
         stackEngine.drawStackCached(ctx, b.key, sx, sy, turn, sc, hpRatio);
+      }
+      // Rooftop High-Ground Ramp Indicator on nearby tall buildings!
+      if (b.hasRooftop && p.forward < 520) {
+        const rp = project3D(b.rampX, b.rampY, 6, tp);
+        if (rp) {
+          const pulse = 0.65 + 0.35 * Math.sin(sim.time * 5);
+          ctx.strokeStyle = `rgba(56, 189, 248, ${pulse.toFixed(2)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.ellipse(rp.sx + shakeX, rp.sy + shakeY, Math.max(8, 22 * rp.persp), Math.max(4, 9 * rp.persp), 0, 0, Math.PI * 2);
+          ctx.stroke();
+          if (p.forward < 360) {
+            ctx.fillStyle = '#bae6fd';
+            ctx.font = 'bold 10px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('▲ 屋上 [E]', rp.sx + shakeX, rp.sy + shakeY - 6);
+          }
+        }
       }
     } else if (item.kind === 'obs') {
       const o = item.obj;
@@ -900,16 +965,26 @@ function render() {
       const key = `${u.type}_${u.faction}`;
       const turn = u.angle + rot - Math.PI / 2;
       const sc = Math.max(0.22, u.scale * p.persp * spriteFactor);
+      const isFlagCarrier = op.gameMode === 'CTF' && (sim.flags.ally.carrier === u || sim.flags.enemy.carrier === u);
 
-      // Ground shadow (skip tiny infantry & distant units for dense-crowd FPS boost!)
-      if (item.shadowP && u.type !== 'inf' && p.forward < 640) {
-        ctx.fillStyle = 'rgba(0,0,0,0.26)';
+      // Flag Carrier Pulsing Beacon Ring!
+      if (isFlagCarrier) {
+        const pulseR = (34 + Math.sin(sim.time * 8) * 6) * p.persp;
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(sx, sy + 2, pulseR, pulseR * 0.4, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (item.shadowP && p.forward < 760) {
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
         ctx.beginPath();
         ctx.ellipse(
           item.shadowP.sx + shakeX,
           item.shadowP.sy + shakeY + 2,
-          Math.max(2, u.radius * 0.9 * item.shadowP.persp),
-          Math.max(1, u.radius * 0.34 * item.shadowP.persp),
+          Math.max(2, u.radius * 0.95 * item.shadowP.persp),
+          Math.max(1, u.radius * 0.36 * item.shadowP.persp),
           0, 0, Math.PI * 2
         );
         ctx.fill();
@@ -918,78 +993,66 @@ function render() {
       if (liveSliceMode && p.forward < 450) stackEngine.drawStackLive(ctx, key, sx, sy, turn, sc);
       else stackEngine.drawStackCached(ctx, key, sx, sy, turn, sc);
 
-      // Helicopter spinning rotor blades
-      if (u.type === 'heli') {
-        ctx.save();
-        ctx.translate(sx, sy - 19 * sc);
-        ctx.scale(1, 0.32);
-        ctx.rotate(u.rotorPhase);
-        ctx.strokeStyle = 'rgba(226, 232, 240, 0.78)';
-        ctx.lineWidth = Math.max(1.2, 2 * sc);
-        const rLen = 19 * sc;
-        ctx.beginPath();
-        ctx.moveTo(-rLen, 0); ctx.lineTo(rLen, 0);
-        ctx.moveTo(0, -rLen); ctx.lineTo(0, rLen);
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // Tactical badges & Muse Pilot Nameplates
-      if (p.forward < 860) {
+      // Always display Name + Role + HP + Tactical Status for EVERY Muse unit!
+      if (p.forward < 1150) {
         const badgeY = sy - 26 * sc;
-        if (u.type === 'cmd') {
-          const bw = Math.max(26, 30 * sc);
-          ctx.fillStyle = 'rgba(0,0,0,0.75)';
-          ctx.fillRect(sx - bw / 2, badgeY - 14, bw, 5);
-          ctx.fillStyle = u.faction === 'ally' ? '#38bdf8' : '#facc15';
-          ctx.fillRect(sx - bw / 2, badgeY - 14, bw * (u.hp / u.maxHp), 5);
-          const label = u.callsign ? `★ ${u.callsign}` : '★ CMD';
-          ctx.font = 'bold 11px sans-serif';
-          ctx.textAlign = 'center';
-          const tw = Math.max(54, label.length * 7 + 10);
-          ctx.fillStyle = u.faction === 'ally' ? 'rgba(12, 32, 54, 0.82)' : 'rgba(54, 16, 16, 0.82)';
-          ctx.fillRect(sx - tw / 2, badgeY - 31, tw, 15);
-          ctx.fillStyle = u.faction === 'ally' ? '#7dd3fc' : '#fde047';
-          ctx.fillText(label, sx, badgeY - 20);
-        } else if (u.type === 'supply' && p.forward < 650) {
-          ctx.fillStyle = u.faction === 'ally' ? '#4ade80' : '#fb923c';
+        const bw = Math.max(30, 34 * sc);
+        ctx.fillStyle = 'rgba(0,0,0,0.78)';
+        ctx.fillRect(sx - bw / 2, badgeY - 12, bw, 5);
+        ctx.fillStyle = u.faction === 'ally' ? '#38bdf8' : '#f87171';
+        ctx.fillRect(sx - bw / 2, badgeY - 12, bw * Math.max(0, u.hp / u.maxHp), 5);
+
+        const roleTag = `${u.roleIcon || ''}${u.callsign}`;
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        const tw = Math.max(66, roleTag.length * 7.2 + 12);
+        ctx.fillStyle = u.faction === 'ally' ? 'rgba(10, 32, 56, 0.86)' : 'rgba(58, 14, 18, 0.86)';
+        ctx.fillRect(sx - tw / 2, badgeY - 29, tw, 15);
+        ctx.strokeStyle = isFlagCarrier ? '#facc15' : (u.role === 'COMMAND' ? '#fde047' : (u.faction === 'ally' ? '#38bdf8' : '#f87171'));
+        ctx.lineWidth = isFlagCarrier || u.role === 'COMMAND' ? 1.8 : 1;
+        ctx.strokeRect(sx - tw / 2, badgeY - 29, tw, 15);
+        ctx.fillStyle = isFlagCarrier ? '#fef08a' : (u.faction === 'ally' ? '#bae6fd' : '#fecaca');
+        ctx.fillText(roleTag, sx, badgeY - 18);
+
+        // Status tag above nameplate
+        let statusTxt = '';
+        let statusCol = '#facc15';
+        if (isFlagCarrier) { statusTxt = '🚩 FLAG CARRIER'; statusCol = '#fde047'; }
+        else if (u.state === 'ROUT') { statusTxt = '! 潰走 (ROUT)'; statusCol = '#facc15'; }
+        else if (u.alt > 20) { statusTxt = '▲ 高所狙撃'; statusCol = '#7dd3fc'; }
+        else if (u.supply < 25 && u.role !== 'SUPPLY') { statusTxt = '弾切れ'; statusCol = '#fb923c'; }
+        else if (u.spottedTimer > 0 && u.faction === 'enemy') { statusTxt = '👁 索敵済'; statusCol = '#f87171'; }
+        if (statusTxt) {
+          ctx.fillStyle = statusCol;
           ctx.font = 'bold 10px sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText(u.returning ? '↺ DEPOT' : '✚ SUPPLY', sx, badgeY - 4);
-        } else if (minorTextCount < 10 && p.forward < 520) {
-          if (u.state === 'ROUT') {
-            ctx.fillStyle = '#facc15';
-            ctx.font = 'bold 11px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('! ROUT', sx, badgeY);
-            minorTextCount++;
-          } else if (u.supply < 25 && u.type === 'tank') {
-            ctx.fillStyle = '#fb923c';
-            ctx.font = 'bold 10px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('LOW AMMO', sx, badgeY);
-            minorTextCount++;
-          }
+          ctx.fillText(statusTxt, sx, badgeY - 33);
         }
       }
     } else if (item.kind === 'player') {
       const pl = item.obj;
       const sc = 2.05 * p.persp * spriteFactor;
-      // Ground shadow
+      const playerHasFlag = op.gameMode === 'CTF' && sim.flags.enemy.carrier === pl;
+      if (playerHasFlag) {
+        const pulseR = (36 + Math.sin(sim.time * 8) * 6) * p.persp;
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.ellipse(sx, sy + 4, pulseR, pulseR * 0.4, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
       ctx.fillStyle = 'rgba(0,0,0,0.42)';
       ctx.beginPath();
       ctx.ellipse(sx, sy + 4, 24 * p.persp, 9 * p.persp, 0, 0, Math.PI * 2);
       ctx.fill();
-      // Live 360° Hull + Independent 360° Turret!
       stackEngine.drawStackLive(ctx, 'tank_player_hull', sx, sy, pl.hullAngle + rot - Math.PI / 2, sc);
       stackEngine.drawStackLive(ctx, 'tank_player_turret', sx, sy, pl.turretAngle + rot - Math.PI / 2, sc, null, 15 * stackEngine.spacing * sc);
     }
   }
 
-  // 6. Fast 3D Perspective Bullets & Glowing Tracers (fillRect = 5x faster than arc/stroke!)
+  // 6. Fast 3D Perspective Bullets & Glowing Tracers
   for (let i = 0; i < sim.bullets.length; i++) {
     const b = sim.bullets[i];
-    const bz = b.antiAir ? 48 : 11;
+    const bz = (b.z || 12) * 1.45;
     const p = project3D(b.x, b.y, bz, tp);
     if (!p || p.sx < -40 || p.sx > W + 40) continue;
     const sz = Math.max(2, b.size * p.persp * 0.72);
@@ -997,23 +1060,39 @@ function render() {
     ctx.fillRect(p.sx + shakeX - sz * 0.5, p.sy + shakeY - sz * 0.5, sz, sz);
   }
 
-  // 6b. 3D Waving CTF Flag Poles (visible across the entire battlefield!)
+  // 6b. Non-obstructive 3D CTF Flags (never slices vertically across center reticle!)
   if (op.gameMode === 'CTF') {
     for (const side of ['ally', 'enemy']) {
       const f = sim.flags[side];
-      const baseZ = f.state === 'CARRIED' ? 32 : 0;
-      const pBot = project3D(f.x, f.y, baseZ, tp);
-      const pTop = project3D(f.x, f.y, baseZ + 88, tp);
+      const carriedByPlayer = f.state === 'CARRIED' && f.carrier === sim.player;
+      let fx = f.x, fy = f.y;
+      let baseZ = f.state === 'CARRIED' ? ((f.carrier?.alt || 0) * 1.45 + 24) : 0;
+      let poleH = 62;
+
+      if (carriedByPlayer) {
+        // Mount compact pennant on right-rear hull corner so center aim sightline stays 100% clear!
+        const ang = sim.player.hullAngle;
+        fx = sim.player.x - Math.cos(ang) * 16 - Math.sin(ang) * 18;
+        fy = sim.player.y - Math.sin(ang) * 16 + Math.cos(ang) * 18;
+        poleH = 22;
+      }
+
+      const pBot = project3D(fx, fy, baseZ, tp);
+      const pTop = project3D(fx, fy, baseZ + poleH, tp);
       if (!pBot || !pTop) continue;
+      // Clip poles too close to camera lens so they never bisect the screen vertically
+      if (!carriedByPlayer && pBot.forward < 85) continue;
+
       ctx.strokeStyle = '#f8fafc';
-      ctx.lineWidth = Math.max(2, 3.5 * pBot.persp * 0.45);
+      ctx.lineWidth = Math.max(1.8, 3.0 * pBot.persp * 0.42);
       ctx.beginPath();
       ctx.moveTo(pBot.sx + shakeX, pBot.sy + shakeY);
       ctx.lineTo(pTop.sx + shakeX, pTop.sy + shakeY);
       ctx.stroke();
-      const fw = Math.max(14, 34 * pTop.persp * 0.55);
-      const fh = Math.max(9, 20 * pTop.persp * 0.55);
-      const wave = Math.sin(sim.time * 9 + (side === 'ally' ? 0 : 2)) * 4;
+
+      const fw = carriedByPlayer ? 18 : Math.max(14, 30 * pTop.persp * 0.52);
+      const fh = carriedByPlayer ? 11 : Math.max(9, 18 * pTop.persp * 0.52);
+      const wave = Math.sin(sim.time * 9 + (side === 'ally' ? 0 : 2)) * 3;
       ctx.fillStyle = side === 'ally' ? '#0ea5e9' : '#ef4444';
       ctx.beginPath();
       ctx.moveTo(pTop.sx + shakeX, pTop.sy + shakeY);
@@ -1021,10 +1100,14 @@ function render() {
       ctx.lineTo(pTop.sx + shakeX, pTop.sy + shakeY + fh);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 11px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(side === 'ally' ? '🚩 BLUE FLAG' : '🚩 RED FLAG', pTop.sx + shakeX, pTop.sy + shakeY - 6);
+
+      if (!carriedByPlayer) {
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        const tag = side === 'ally' ? '🚩 BLUE FLAG' : '🚩 RED FLAG';
+        ctx.fillText(tag, pTop.sx + shakeX, pTop.sy + shakeY - 6);
+      }
     }
   }
 
@@ -1130,27 +1213,56 @@ function renderMinimap() {
   for (let i = 0; i < sim.units.length; i++) {
     const u = sim.units[i];
     if (u.dead) continue;
-    if (u.type === 'cmd') {
+    if (u.role === 'COMMAND') {
       mctx.fillStyle = u.faction === 'ally' ? '#7dd3fc' : '#facc15';
-      mctx.fillRect(u.x * s - 2.5, u.y * s - 2.5, 5, 5);
-    } else if (u.type === 'supply') {
+      mctx.fillRect(u.x * s - 3, u.y * s - 3, 6, 6);
+    } else if (u.role === 'SUPPLY') {
       mctx.fillStyle = u.faction === 'ally' ? '#4ade80' : '#fb923c';
-      mctx.fillRect(u.x * s - 2, u.y * s - 2, 4, 4);
+      mctx.fillRect(u.x * s - 2.5, u.y * s - 2.5, 5, 5);
     } else {
       mctx.fillStyle = u.faction === 'ally' ? '#38bdf8' : '#f87171';
-      mctx.fillRect(u.x * s - 1, u.y * s - 1, 2, 2);
+      mctx.fillRect(u.x * s - 2, u.y * s - 2, 4, 4);
     }
   }
 
   mctx.fillStyle = '#0ea5e9'; mctx.fillRect(op.allyHQ.x * s - 4, op.allyHQ.y * s - 4, 8, 8);
   mctx.fillStyle = '#ef4444'; mctx.fillRect(op.enemyHQ.x * s - 4, op.enemyHQ.y * s - 4, 8, 8);
 
+  if (op.gameMode === 'CTF') {
+    for (const side of ['ally', 'enemy']) {
+      const f = sim.flags[side];
+      mctx.strokeStyle = '#facc15';
+      mctx.lineWidth = 1.5;
+      mctx.fillStyle = side === 'ally' ? '#38bdf8' : '#ef4444';
+      mctx.beginPath();
+      mctx.arc(f.x * s, f.y * s, 4.5, 0, Math.PI * 2);
+      mctx.fill();
+      mctx.stroke();
+    }
+  }
+
   if (sim.player.alive) {
     mctx.fillStyle = '#ffffff';
     mctx.beginPath();
-    mctx.arc(sim.player.x * s, sim.player.y * s, 3.5, 0, Math.PI * 2);
+    mctx.arc(sim.player.x * s, sim.player.y * s, 3.8, 0, Math.PI * 2);
     mctx.fill();
   }
+}
+
+function getRelativeArrow(fromX, fromY, fromAngle, toX, toY) {
+  let rel = Math.atan2(toY - fromY, toX - fromX) - fromAngle;
+  while (rel > Math.PI) rel -= Math.PI * 2;
+  while (rel < -Math.PI) rel += Math.PI * 2;
+  const arrows = ['↑', '↗', '→', '↘', '↓', '↙', '←', '↖'];
+  const idx = (Math.round((rel / (Math.PI * 2)) * 8) + 8) % 8;
+  return arrows[idx];
+}
+
+function formatFlagState(f) {
+  if (f.state === 'HOME') return '自陣';
+  if (f.state === 'DROPPED') return `落下(${Math.ceil(f.dropTimer || 0)}s)`;
+  const cName = f.carrier ? (f.carrier === sim.player ? '自機' : (f.carrier.callsign || 'Muse')) : '運搬中';
+  return `奪取中:${cName}`;
 }
 
 function updateHUD() {
@@ -1164,17 +1276,44 @@ function updateHUD() {
   const ss = String(Math.floor(sim.time % 60)).padStart(2, '0');
   el.timerBox.textContent = `${mm}:${ss}`;
 
-  op.sectors.forEach((sec, i) => {
-    const pill = document.getElementById(`sec${i}`);
-    pill.className = `sector-pill ${sec.owner === 'ally' ? 'ally' : sec.owner === 'enemy' ? 'enemy' : ''}`;
-  });
+  const isCTF = op.gameMode === 'CTF';
+  if (flagEl.bar) flagEl.bar.classList.toggle('hidden', !isCTF);
+  if (flagEl.sectorsWrap) flagEl.sectorsWrap.style.display = isCTF ? 'none' : 'flex';
+
+  if (isCTF && flagEl.bar) {
+    flagEl.blue.textContent = `🔵自陣旗: ${formatFlagState(sim.flags.ally)}`;
+    flagEl.red.textContent = `🔴敵陣旗: ${formatFlagState(sim.flags.enemy)}`;
+    flagEl.score.textContent = `🚩 ${sim.flagScore.ally} - ${sim.flagScore.enemy} (${sim.flagWinTarget}先取)`;
+
+    const p = sim.player;
+    if (sim.flags.enemy.carrier === p) {
+      const d = Math.round(Math.hypot(op.allyHQ.x - p.x, op.allyHQ.y - p.y));
+      const arr = getRelativeArrow(p.x, p.y, cam.angle, op.allyHQ.x, op.allyHQ.y);
+      flagEl.guide.textContent = `🚩 自陣HQへ持ち帰れ！ ${d}m ${arr}`;
+    } else if (sim.flags.ally.state !== 'HOME') {
+      const f = sim.flags.ally;
+      const d = Math.round(Math.hypot(f.x - p.x, f.y - p.y));
+      const arr = getRelativeArrow(p.x, p.y, cam.angle, f.x, f.y);
+      flagEl.guide.textContent = `⚠ 自陣旗を追え！ ${d}m ${arr}`;
+    } else {
+      const f = sim.flags.enemy;
+      const d = Math.round(Math.hypot(f.x - p.x, f.y - p.y));
+      const arr = getRelativeArrow(p.x, p.y, cam.angle, f.x, f.y);
+      flagEl.guide.textContent = `▶ 敵旗まで ${d}m ${arr}`;
+    }
+  } else {
+    op.sectors.forEach((sec, i) => {
+      const pill = document.getElementById(`sec${i}`);
+      pill.className = `sector-pill ${sec.owner === 'ally' ? 'ally' : sec.owner === 'enemy' ? 'enemy' : ''}`;
+    });
+  }
 
   let aCnt = 0, eCnt = 0, aCmd = 0, eCmd = 0, supCnt = 0;
   for (let i = 0; i < sim.units.length; i++) {
     const u = sim.units[i];
-    if (u.faction === 'ally') { aCnt++; if (u.type === 'cmd') aCmd++; }
-    else { eCnt++; if (u.type === 'cmd') eCmd++; }
-    if (u.type === 'supply') supCnt++;
+    if (u.faction === 'ally') { aCnt++; if (u.role === 'COMMAND') aCmd++; }
+    else { eCnt++; if (u.role === 'COMMAND') eCmd++; }
+    if (u.role === 'SUPPLY') supCnt++;
   }
   el.fpsNum.textContent = currentFps;
   el.unitNum.textContent = sim.units.length + (sim.player.alive ? 1 : 0);
@@ -1184,11 +1323,12 @@ function updateHUD() {
   el.enemyCmdCount.textContent = eCmd;
   el.supCount.textContent = supCnt;
   el.routCount.textContent = sim.stats.routedNow;
-  el.envStatus.textContent = `${op.mapType} | ${op.weather.id} | ${op.directive.id} | T${meta.selectedThreat}`;
+  el.envStatus.textContent = `${op.mapType} | ${op.weather.id} | ${isCTF ? 'CTF' : 'CONQUEST'} | K:${sim.stats.kills}`;
 
   const p = sim.player;
   if (p.alive) {
-    el.playerStatusText.textContent = `${sim.chassis.name.split(' ')[0]} LV.${p.level} — HP ${Math.ceil(p.hp)}/${p.maxHp} | RALLY:${p.rallyCount}`;
+    const roofTag = p.alt > 20 ? ' | ▲高所(+25%)' : '';
+    el.playerStatusText.textContent = `${sim.chassis.name.split(' ')[0]} LV.${p.level} — HP ${Math.ceil(p.hp)}/${p.maxHp}${roofTag}`;
     el.playerHpBar.style.width = `${Math.max(0, (p.hp / p.maxHp) * 100)}%`;
   } else {
     el.playerStatusText.textContent = `RESPAWNING IN ${p.respawnTimer.toFixed(1)}s...`;
@@ -1242,12 +1382,16 @@ function loop(ts) {
       turretAngle = sim.player.hullAngle;
     }
 
+    const doRoof = roofPressedOnce;
+    roofPressedOnce = false;
+
     sim.step(dt, {
       throttle,
       turn,
       turretAngle,
       fire: mouse.down || keys.KeyJ || touchInput.aimActive || touchInput.fireBtn || (gp ? gp.fire : false),
       boost: keys.Space || touchInput.boost || (gp ? gp.boost : false),
+      toggleRoof: doRoof,
     });
 
     const followRate = 1 - Math.exp(-7.5 * dt);
@@ -1267,6 +1411,7 @@ function loop(ts) {
 }
 
 async function boot() {
+  if (meta.selectedMap === 'RANDOM') meta.selectedMap = 'URBAN';
   await stackEngine.loadAll('assets/slices');
   setTouchMode(mobileMode);
   prepareBriefing(undefined, true);

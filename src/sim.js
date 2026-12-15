@@ -128,6 +128,29 @@ class SpatialGrid {
   }
 }
 
+export const MUSE_ROLES = {
+  COMMAND:   { id: 'COMMAND',   label: '指揮', icon: '★', sprite: 'cmd',    hp: 360, speed: 78,  range: 340, fireCd: 1.55, dmg: 24, radius: 22, scale: 2.15 },
+  SUPPLY:    { id: 'SUPPLY',    label: '補給', icon: '✚', sprite: 'supply', hp: 260, speed: 94,  range: 240, fireCd: 1.35, dmg: 14, radius: 19, scale: 1.95 },
+  SCOUT:     { id: 'SCOUT',     label: '斥候', icon: '⚡', sprite: 'tank',   hp: 230, speed: 128, range: 330, fireCd: 1.15, dmg: 20, radius: 17, scale: 1.78 },
+  ASSAULT:   { id: 'ASSAULT',   label: '突撃', icon: '🛡', sprite: 'tank',   hp: 390, speed: 84,  range: 330, fireCd: 1.55, dmg: 34, radius: 21, scale: 2.08 },
+  OVERWATCH: { id: 'OVERWATCH', label: '高所', icon: '🎯', sprite: 'tank',   hp: 250, speed: 88,  range: 460, fireCd: 1.75, dmg: 32, radius: 18, scale: 1.90 },
+};
+
+const ALLY_ROSTER = [
+  { name: 'Muse-Marshal', role: 'COMMAND',   lane: 0.50 },
+  { name: 'Muse-Logi',    role: 'SUPPLY',    lane: 0.36 },
+  { name: 'Muse-Viper',   role: 'SCOUT',     lane: 0.24 },
+  { name: 'Muse-Hawk',    role: 'OVERWATCH', lane: 0.74 },
+];
+
+const ENEMY_ROSTER = [
+  { name: 'Red-Kaiser',   role: 'COMMAND',   lane: 0.50 },
+  { name: 'Red-Convoy',   role: 'SUPPLY',    lane: 0.64 },
+  { name: 'Red-Shadow',   role: 'SCOUT',     lane: 0.76 },
+  { name: 'Red-Breaker',  role: 'ASSAULT',   lane: 0.42 },
+  { name: 'Red-Eagle',    role: 'OVERWATCH', lane: 0.26 },
+];
+
 export class GameSim {
   constructor(operation, meta, callbacks) {
     this.op = operation;
@@ -136,9 +159,10 @@ export class GameSim {
     this.threat = getThreatConfig(meta.selectedThreat);
     this.cb = callbacks;
 
-    this.grid = new SpatialGrid(140);
+    this.grid = new SpatialGrid(160);
     this.queryBuf = [];
     this.units = [];
+    this.respawnQueue = [];
     this.bullets = [];
     this.particles = [];
     this.radioLinks = [];
@@ -146,22 +170,23 @@ export class GameSim {
     this.nextUnitId = 1;
 
     this.time = 0;
-    this.allyTickets = 900;
-    this.enemyTickets = Math.round(900 * (0.92 + this.threat.lv * 0.08));
-    this.maxAllyTickets = 900;
+    const baseTickets = operation.gameMode === 'CTF' ? 600 : 500;
+    this.allyTickets = baseTickets;
+    this.enemyTickets = Math.round(baseTickets * (0.95 + this.threat.lv * 0.05));
+    this.maxAllyTickets = baseTickets;
     this.maxEnemyTickets = this.enemyTickets;
     this.ended = false;
     this.winner = null;
 
     this.hitstop = 0;
-    this.sandstormPulse = 0; // Desert dynamic sandstorm waves
+    this.sandstormPulse = 0;
 
     // Capture The Flag (CTF) mode state
     this.flagScore = { ally: 0, enemy: 0 };
     this.flagWinTarget = 3;
     this.flags = {
-      ally: { x: operation.allyHQ.x, y: operation.allyHQ.y - 68, homeX: operation.allyHQ.x, homeY: operation.allyHQ.y - 68, state: 'HOME', carrier: null },
-      enemy: { x: operation.enemyHQ.x, y: operation.enemyHQ.y + 68, homeX: operation.enemyHQ.x, homeY: operation.enemyHQ.y + 68, state: 'HOME', carrier: null },
+      ally:  { x: operation.allyHQ.x,  y: operation.allyHQ.y - 78,  homeX: operation.allyHQ.x,  homeY: operation.allyHQ.y - 78,  state: 'HOME', carrier: null, dropTimer: 0 },
+      enemy: { x: operation.enemyHQ.x, y: operation.enemyHQ.y + 78, homeX: operation.enemyHQ.x, homeY: operation.enemyHQ.y + 78, state: 'HOME', carrier: null, dropTimer: 0 },
     };
 
     this.stats = {
@@ -173,6 +198,11 @@ export class GameSim {
       maxRoutedAtOnce: 0,
       routedNow: 0,
       lowAmmoEnemy: 0,
+      flagCaptures: 0,
+      flagReturns: 0,
+      rooftopKills: 0,
+      damageDealt: 0,
+      teamKills: 0,
     };
 
     const armorMult = 1 + (meta.doctrines.armor || 0) * 0.15;
@@ -180,10 +210,15 @@ export class GameSim {
     const maxHp = Math.round(this.chassis.hp * armorMult);
 
     this.player = {
+      name: 'YOU (突撃指揮)',
+      role: 'ASSAULT',
       x: operation.allyHQ.x,
-      y: operation.allyHQ.y - 110,
+      y: operation.allyHQ.y - 120,
       vx: 0,
       vy: 0,
+      alt: 0,
+      roofBuilding: null,
+      roofCd: 0,
       hullAngle: -Math.PI / 2,
       turretAngle: -Math.PI / 2,
       hp: maxHp,
@@ -206,123 +241,101 @@ export class GameSim {
       nextXp: 85,
       xpMult: signalMult,
       mods: new Set(this.chassis.startMods),
-      rallyRadius: Math.round(230 * signalMult),
+      rallyRadius: Math.round(280 * signalMult),
       rallyCount: 0,
+      supply: 100,
     };
 
-    this.waveTimer = 3.5;
-    this.airTimer = 6.0;
     this.screenShake = 0;
-
     this._spawnInitialArmies();
   }
 
   _spawnInitialArmies() {
-    const logiLv = this.meta.doctrines.logistics || 0;
-    for (const faction of ['ally', 'enemy']) {
-      const isAlly = faction === 'ally';
-      const baseY = isAlly ? WORLD_SIZE - 420 : 420;
-      const midY = isAlly ? WORLD_SIZE * 0.68 : WORLD_SIZE * 0.32;
-
-      // 5 Command Tanks per side
-      for (let i = 0; i < 5; i++) {
-        const laneX = 420 + (i / 4) * (WORLD_SIZE - 840);
-        this.spawnUnit('cmd', faction, laneX, baseY + (Math.random() - 0.5) * 140);
-      }
-      // 4 Supply Trucks per side (+ logistics doctrine for ally)
-      const supplyCount = isAlly ? 4 + logiLv : 4;
-      for (let i = 0; i < supplyCount; i++) {
-        const rx = this.op.vRoads[i % this.op.vRoads.length];
-        this.spawnUnit('supply', faction, rx + (Math.random() - 0.5) * 40, baseY + (isAlly ? 60 : -60));
-      }
-      // 22 Main Battle Tanks per side
-      const tankCount = isAlly ? 22 : Math.round(22 * (0.9 + this.threat.lv * 0.1));
-      for (let i = 0; i < tankCount; i++) {
-        const x = 280 + Math.random() * (WORLD_SIZE - 560);
-        const y = midY + (Math.random() - 0.5) * 320;
-        this.spawnUnit('tank', faction, x, y);
-      }
-      // 76 Infantry per side
-      for (let i = 0; i < 76; i++) {
-        const x = 240 + Math.random() * (WORLD_SIZE - 480);
-        const y = midY + (Math.random() - 0.5) * 460;
-        this.spawnUnit('inf', faction, x, y);
-      }
-      // Helicopters & Fighter Jets
-      const heliCount = !isAlly && this.op.directive.airMult > 1.2 ? 6 : 4;
-      for (let i = 0; i < heliCount; i++) {
-        this.spawnUnit('heli', faction, 360 + Math.random() * (WORLD_SIZE - 720), baseY);
-      }
-      const jetCount = !isAlly && this.op.directive.airMult > 1.2 ? 3 : 2;
-      for (let i = 0; i < jetCount; i++) {
-        this.spawnUnit('jet', faction, 300 + Math.random() * (WORLD_SIZE - 600), isAlly ? WORLD_SIZE - 120 : 120);
-      }
+    for (const slot of ALLY_ROSTER) {
+      const x = 360 + slot.lane * (WORLD_SIZE - 720);
+      const y = WORLD_SIZE - 360 + (Math.random() - 0.5) * 60;
+      this.spawnMuse(slot.role, 'ally', x, y, slot.name);
+    }
+    for (const slot of ENEMY_ROSTER) {
+      const x = 360 + slot.lane * (WORLD_SIZE - 720);
+      const y = 360 + (Math.random() - 0.5) * 60;
+      this.spawnMuse(slot.role, 'enemy', x, y, slot.name);
     }
   }
 
-  spawnUnit(type, faction, x, y) {
+  spawnMuse(roleId, faction, x, y, name) {
+    const r = MUSE_ROLES[roleId] || MUSE_ROLES.ASSAULT;
     const dir = this.op.directive;
     const isAlly = faction === 'ally';
     const eMult = isAlly ? 1.0 : this.threat.enemyMult;
-    const logiSpd = isAlly ? 1 + (this.meta.doctrines.logistics || 0) * 0.2 : 1.0;
+    const logiSpd = isAlly && roleId === 'SUPPLY' ? 1 + (this.meta.doctrines.logistics || 0) * 0.15 : 1.0;
 
-    let hp = 46, speed = 48, range = 190, fireCd = 1.05, dmg = 5, radius = 8, alt = 0, scale = 1.75;
-
-    if (type === 'inf') {
-      hp = Math.round(46 * eMult); speed = 48; range = 190; fireCd = 1.05; dmg = 5; radius = 8; scale = 1.75;
-    } else if (type === 'tank') {
-      hp = Math.round(170 * eMult); speed = 64; range = 290; fireCd = 1.95; dmg = 22; radius = 18; scale = 1.85;
-    } else if (type === 'cmd') {
-      hp = Math.round(280 * (isAlly ? 1.0 : dir.cmdHpMult * eMult));
-      speed = 54; range = 300; fireCd = 1.85; dmg = 18; radius = 21; scale = 2.05;
-    } else if (type === 'supply') {
-      hp = 125; speed = 78 * logiSpd; range = 0; fireCd = 99; dmg = 0; radius = 17; scale = 1.85;
-    } else if (type === 'heli') {
-      hp = Math.round(135 * eMult); speed = 115; range = 310; fireCd = 1.1; dmg = 14; radius = 19; alt = 42; scale = 1.85;
-    } else if (type === 'jet') {
-      hp = Math.round(110 * eMult); speed = 260; range = 360; fireCd = 1.5; dmg = 28; radius = 20; alt = 76; scale = 1.9;
-    }
-
-    const cmdNamesAlly = ['Muse-Alpha', 'Muse-Logi', 'Muse-Echo', 'Muse-Viper', 'Muse-Nova'];
-    const cmdNamesEnemy = ['Muse-Bastion', 'Muse-Zero', 'Muse-Sniper', 'Muse-Flak', 'Muse-Omega'];
-    const callsign = type === 'cmd'
-      ? (isAlly ? cmdNamesAlly[this.nextUnitId % cmdNamesAlly.length] : cmdNamesEnemy[this.nextUnitId % cmdNamesEnemy.length])
-      : '';
-
+    const hp = Math.round(r.hp * (roleId === 'COMMAND' && !isAlly ? dir.cmdHpMult * eMult : eMult));
     const u = {
       id: this.nextUnitId++,
-      type,
+      type: r.sprite,
+      role: roleId,
+      roleLabel: r.label,
+      roleIcon: r.icon,
       faction,
-      callsign,
-      x: Math.max(80, Math.min(WORLD_SIZE - 80, x)),
-      y: Math.max(80, Math.min(WORLD_SIZE - 80, y)),
+      callsign: name,
+      x: Math.max(90, Math.min(WORLD_SIZE - 90, x)),
+      y: Math.max(90, Math.min(WORLD_SIZE - 90, y)),
       vx: 0,
       vy: 0,
       angle: isAlly ? -Math.PI / 2 : Math.PI / 2,
       hp,
       maxHp: hp,
-      speed,
-      range,
-      fireCd,
-      reload: Math.random() * Math.min(2, fireCd),
-      dmg,
-      radius,
-      alt,
-      scale,
+      speed: r.speed * logiSpd,
+      range: r.range,
+      fireCd: r.fireCd,
+      reload: Math.random() * 0.6,
+      dmg: Math.round(r.dmg * (isAlly ? 1.0 : 0.92 + this.threat.lv * 0.06)),
+      radius: r.radius,
+      alt: 0,
+      roofBuilding: null,
+      scale: r.scale,
       morale: 100,
-      supply: 100, // Ammo & Fuel (0..100)
-      cargo: type === 'supply' ? 100 : 0, // Supply truck payload
+      supply: 100,
+      cargo: roleId === 'SUPPLY' ? 100 : 0,
       returning: false,
       state: 'ADVANCE',
       cmdLinked: false,
       ralliedTimer: 0,
+      spottedTimer: 0,
       targetSector: Math.floor(Math.random() * 3),
       dead: false,
-      rotorPhase: Math.random() * Math.PI * 2,
       hitFlash: 0,
+      kills: 0,
     };
     this.units.push(u);
     return u;
+  }
+
+  /** True 2.5D Line-of-Sight check through intact urban buildings! */
+  hasLineOfSight(x1, y1, z1, x2, y2, z2) {
+    const elevMax = Math.max(z1 || 0, z2 || 0);
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    if (len2 < 1) return true;
+    const bldgs = this.op.buildings;
+    for (let i = 0; i < bldgs.length; i++) {
+      const b = bldgs[i];
+      if (b.destroyed) continue;
+      // High ground (>= roofAlt) can shoot over buildings of equal or lower height
+      if (elevMax >= (b.roofAlt || 36) + 2) continue;
+      // Skip if shooter or target is standing right on/against this building
+      const t = Math.max(0, Math.min(1, ((b.x - x1) * dx + (b.y - y1) * dy) / len2));
+      if (t <= 0.05 || t >= 0.95) continue;
+      const cx = x1 + dx * t;
+      const cy = y1 + dy * t;
+      const ddx = b.x - cx;
+      const ddy = b.y - cy;
+      const effR = b.radius * 0.86;
+      if (ddx * ddx + ddy * ddy < effR * effR) return false;
+    }
+    return true;
   }
 
   applyUpgrade(id) {
@@ -436,21 +449,57 @@ export class GameSim {
 
   _updatePlayer(dt, input) {
     const p = this.player;
+    p.roofCd = Math.max(0, p.roofCd - dt);
     if (!p.alive) {
       p.respawnTimer -= dt;
       if (p.respawnTimer <= 0) {
         p.alive = true;
         p.hp = p.maxHp;
+        p.alt = 0;
+        p.roofBuilding = null;
         p.x = this.op.allyHQ.x;
-        p.y = this.op.allyHQ.y - 100;
+        p.y = this.op.allyHQ.y - 110;
         p.hullAngle = -Math.PI / 2;
-        this.cb.onEvent('プレイヤー戦車、前線へ緊急再出撃！', 'ally');
+        this.cb.onEvent('プレイヤー戦車、前線へ再出撃！', 'ally', 1);
       }
       return;
     }
 
     if (p.mods.has('repair_aura')) {
       p.hp = Math.min(p.maxHp, p.hp + 13 * dt);
+    }
+
+    // Rooftop High-Ground Mount / Dismount (key E or Touch button near ramp)
+    if (p.roofBuilding && p.roofBuilding.destroyed) {
+      p.roofBuilding = null;
+      p.alt = 0;
+    }
+    if (input.toggleRoof && p.roofCd <= 0) {
+      if (p.roofBuilding) {
+        const b = p.roofBuilding;
+        p.x = b.rampX;
+        p.y = b.rampY;
+        p.alt = 0;
+        p.roofBuilding = null;
+        p.roofCd = 0.6;
+        this.cb.onEvent('▼ 屋上から地上へ降下', 'ally', 1);
+      } else {
+        let bestB = null, bestD = 92;
+        for (const b of this.op.buildings) {
+          if (b.destroyed || !b.hasRooftop) continue;
+          const d = Math.hypot(p.x - b.rampX, p.y - b.rampY);
+          if (d < bestD) { bestD = d; bestB = b; }
+        }
+        if (bestB) {
+          p.roofBuilding = bestB;
+          p.x = bestB.x;
+          p.y = bestB.y;
+          p.alt = bestB.roofAlt;
+          p.roofCd = 0.6;
+          this.cb.onSfx('pop', 540);
+          this.cb.onEvent('▲ ビル屋上へ展開！（高所ボーナス: 射程+35%・火力+25%・遮蔽越し射撃）', 'ally', 1);
+        }
+      }
     }
 
     p.boostCd = Math.max(0, p.boostCd - dt);
@@ -461,9 +510,8 @@ export class GameSim {
       this.cb.onSfx('pop', 260);
       this.cb.onRumble(0.35, 120);
       if (p.mods.has('dozer_ram')) {
-        const near = this.grid.query(p.x, p.y, p.rallyRadius, this.queryBuf);
-        for (const u of near) {
-          if (u.faction === 'ally') {
+        for (const u of this.units) {
+          if (u.faction === 'ally' && !u.dead && Math.hypot(u.x - p.x, u.y - p.y) < p.rallyRadius) {
             u.morale = Math.min(100, u.morale + 35);
             u.ralliedTimer = 4.0;
           }
@@ -474,34 +522,57 @@ export class GameSim {
 
     p.hullAngle += input.turn * p.turnRate * dt;
     const baseSpeed = p.mods.has('dozer_ram') ? p.baseSpeed * 1.16 : p.baseSpeed;
-    const spd = p.boostTime > 0 ? baseSpeed * 1.65 : baseSpeed;
+    const inRubble = p.alt === 0 && this._isInRubble(p.x, p.y);
+    const spd = (p.boostTime > 0 ? baseSpeed * 1.65 : baseSpeed) * (inRubble ? 0.58 : 1.0);
     p.vx = Math.cos(p.hullAngle) * input.throttle * spd;
     p.vy = Math.sin(p.hullAngle) * input.throttle * spd;
 
     p.x = Math.max(60, Math.min(WORLD_SIZE - 60, p.x + p.vx * dt));
     p.y = Math.max(60, Math.min(WORLD_SIZE - 60, p.y + p.vy * dt));
 
-    for (const b of this.op.buildings) {
-      if (b.destroyed) continue;
-      const dx = p.x - b.x;
-      const dy = p.y - b.y;
-      const minD = p.radius + b.radius;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < minD * minD && d2 > 0.01) {
-        const d = Math.sqrt(d2);
-        p.x = b.x + (dx / d) * minD;
-        p.y = b.y + (dy / d) * minD;
-        if (p.boostTime > 0 && p.mods.has('dozer_ram')) {
-          this.damageBuilding(b, 55 * dt * 10, true);
+    if (p.roofBuilding) {
+      // Constrain tank to rooftop deck; driving far off edge drops back to street
+      const b = p.roofBuilding;
+      const dist = Math.hypot(p.x - b.x, p.y - b.y);
+      if (dist > b.radius * 0.82) {
+        if (Math.abs(input.throttle) > 0.5 && dist > b.radius * 1.05) {
+          p.alt = 0;
+          p.roofBuilding = null;
+          this.cb.onEvent('▼ 屋上から地上へ降下', 'ally', 1);
+        } else {
+          const ang = Math.atan2(p.y - b.y, p.x - b.x);
+          p.x = b.x + Math.cos(ang) * (b.radius * 0.82);
+          p.y = b.y + Math.sin(ang) * (b.radius * 0.82);
         }
       }
-    }
-
-    if (Math.hypot(p.vx, p.vy) > 60) {
-      const near = this.grid.query(p.x, p.y, p.radius + 14, this.queryBuf);
-      for (const u of near) {
-        if (u.faction === 'enemy' && u.type === 'inf' && u.alt === 0) {
-          this.damageUnit(u, p.mods.has('dozer_ram') ? 80 : 28, true);
+    } else {
+      for (const b of this.op.buildings) {
+        if (b.destroyed) continue;
+        const dx = p.x - b.x;
+        const dy = p.y - b.y;
+        const minD = p.radius + b.radius;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < minD * minD && d2 > 0.01) {
+          const d = Math.sqrt(d2);
+          p.x = b.x + (dx / d) * minD;
+          p.y = b.y + (dy / d) * minD;
+          if (p.boostTime > 0 && p.mods.has('dozer_ram')) {
+            this.damageBuilding(b, 55 * dt * 10, true);
+          }
+        }
+      }
+      if (this.op.obstacles) {
+        for (const o of this.op.obstacles) {
+          if (o.destroyed) continue;
+          const dx = p.x - o.x;
+          const dy = p.y - o.y;
+          const minD = p.radius + o.radius;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < minD * minD && d2 > 0.01) {
+            const d = Math.sqrt(d2);
+            p.x = o.x + (dx / d) * minD;
+            p.y = o.y + (dy / d) * minD;
+          }
         }
       }
     }
@@ -515,6 +586,8 @@ export class GameSim {
       this.screenShake = Math.max(this.screenShake, 5);
       this.cb.onSfx('cannon', p.cannonDmg >= 80);
       this.cb.onRumble(0.25, 70);
+      const highGroundMult = p.alt > 20 ? 1.25 : 1.0;
+      const lifeMult = p.alt > 20 ? 1.35 : 1.0;
       const shots = twin ? [-7, 7] : [0];
       for (const off of shots) {
         const perp = p.turretAngle + Math.PI / 2;
@@ -523,69 +596,22 @@ export class GameSim {
         this.bullets.push({
           x: bx,
           y: by,
-          vx: Math.cos(p.turretAngle) * 580,
-          vy: Math.sin(p.turretAngle) * 580,
+          z: p.alt + 12,
+          vx: Math.cos(p.turretAngle) * 610,
+          vy: Math.sin(p.turretAngle) * 610,
           faction: 'ally',
           fromPlayer: true,
-          dmg: p.mods.has('ap_pierce') ? Math.round(p.cannonDmg * 1.2) : p.cannonDmg,
+          shooterName: p.name,
+          fromRoof: p.alt > 20,
+          dmg: Math.round((p.mods.has('ap_pierce') ? p.cannonDmg * 1.2 : p.cannonDmg) * highGroundMult),
           splash: p.mods.has('he_demo') ? 74 : 26,
           pierce: p.mods.has('ap_pierce') ? 2 : 0,
           antiAir: false,
-          life: 1.05,
-          color: p.mods.has('ap_pierce') ? '#38bdf8' : '#fde047',
-          size: 4.5,
+          life: 1.05 * lifeMult,
+          color: p.alt > 20 ? '#38bdf8' : (p.mods.has('ap_pierce') ? '#38bdf8' : '#fde047'),
+          size: 4.8,
         });
         this.spawnParticle(bx, by, '#fef08a', 0.16, 12, 0);
-      }
-    }
-
-    // Auto-AA Flak
-    p.aaReload = Math.max(0, p.aaReload - dt);
-    if (p.mods.has('auto_aa') && p.aaReload <= 0) {
-      const near = this.grid.query(p.x, p.y, 460, this.queryBuf);
-      let bestAir = null, bestD = 999999;
-      for (const u of near) {
-        if (u.faction === 'enemy' && u.alt > 0) {
-          const d = Math.hypot(u.x - p.x, u.y - p.y);
-          if (d < bestD) { bestD = d; bestAir = u; }
-        }
-      }
-      if (bestAir) {
-        p.aaReload = 0.22;
-        this.cb.onSfx('pop', 820);
-        const leadT = bestD / 660;
-        const ang = Math.atan2(bestAir.y + bestAir.vy * leadT - p.y, bestAir.x + bestAir.vx * leadT - p.x);
-        this.bullets.push({
-          x: p.x, y: p.y,
-          vx: Math.cos(ang) * 660, vy: Math.sin(ang) * 660,
-          faction: 'ally', fromPlayer: true,
-          dmg: 34, splash: 22, pierce: 0, antiAir: true,
-          life: 0.78, color: '#67e8f9', size: 3.5,
-        });
-      }
-    }
-
-    // Coaxial MG
-    p.mgReload = Math.max(0, p.mgReload - dt);
-    if (p.mods.has('coax_mg') && p.mgReload <= 0) {
-      const near = this.grid.query(p.x, p.y, 260, this.queryBuf);
-      let bestInf = null, bestD = 999999;
-      for (const u of near) {
-        if (u.faction === 'enemy' && u.type === 'inf') {
-          const d = Math.hypot(u.x - p.x, u.y - p.y);
-          if (d < bestD) { bestD = d; bestInf = u; }
-        }
-      }
-      if (bestInf) {
-        p.mgReload = 0.14;
-        const ang = Math.atan2(bestInf.y - p.y, bestInf.x - p.x) + (Math.random() - 0.5) * 0.08;
-        this.bullets.push({
-          x: p.x, y: p.y,
-          vx: Math.cos(ang) * 540, vy: Math.sin(ang) * 540,
-          faction: 'ally', fromPlayer: true,
-          dmg: 14, splash: 0, pierce: 0, antiAir: false,
-          life: 0.55, color: '#fbbf24', size: 2.2,
-        });
       }
     }
   }
@@ -595,74 +621,83 @@ export class GameSim {
     this.supplyLinks.length = 0;
     const p = this.player;
     const dir = this.op.directive;
-    const cmdRangeBase = dir.id === 'IRON_DISCIPLINE' ? 340 : 275;
+    const cmdRangeBase = dir.id === 'IRON_DISCIPLINE' ? 430 : 370;
 
     for (let i = 0; i < this.units.length; i++) {
       this.units[i].cmdLinked = false;
+      this.units[i].spottedTimer = Math.max(0, this.units[i].spottedTimer - dt);
     }
 
     for (let i = 0; i < this.units.length; i++) {
       const u = this.units[i];
       if (u.dead) continue;
 
-      if (u.type === 'cmd') {
-        const rad = u.faction === 'enemy' ? cmdRangeBase : 275;
-        const near = this.grid.query(u.x, u.y, rad, this.queryBuf);
-        let linked = 0;
-        for (let j = 0; j < near.length; j++) {
-          const ally = near[j];
-          if (ally === u || ally.faction !== u.faction || ally.alt > 0) continue;
-          ally.cmdLinked = true;
-          ally.morale = Math.min(100, ally.morale + 14 * dt);
-          if (linked < 10) {
+      if (u.role === 'COMMAND') {
+        const rad = u.faction === 'enemy' ? cmdRangeBase : 370;
+        for (let j = 0; j < this.units.length; j++) {
+          const ally = this.units[j];
+          if (ally === u || ally.dead || ally.faction !== u.faction) continue;
+          if (Math.hypot(ally.x - u.x, ally.y - u.y) <= rad) {
+            ally.cmdLinked = true;
+            ally.morale = Math.min(100, ally.morale + 16 * dt);
             this.radioLinks.push({ x1: u.x, y1: u.y, x2: ally.x, y2: ally.y, faction: u.faction, isPlayer: false });
-            linked++;
           }
         }
-      } else if (u.type === 'supply' && u.cargo > 5) {
-        // Resupply nearby friendly combat units!
-        const near = this.grid.query(u.x, u.y, 175, this.queryBuf);
-        let fed = 0;
-        for (let j = 0; j < near.length; j++) {
-          const ally = near[j];
-          if (ally === u || ally.faction !== u.faction || ally.alt > 0 || ally.type === 'supply') continue;
-          if (ally.supply < 92) {
-            const transfer = Math.min(u.cargo, 42 * dt);
-            ally.supply = Math.min(100, ally.supply + transfer * 1.4);
-            ally.hp = Math.min(ally.maxHp, ally.hp + 4 * dt);
-            u.cargo = Math.max(0, u.cargo - transfer * 0.35);
-            if (fed < 6) {
-              this.supplyLinks.push({ x1: u.x, y1: u.y, x2: ally.x, y2: ally.y, faction: u.faction });
-              fed++;
-            }
+        if (u.faction === 'ally' && p.alive && Math.hypot(p.x - u.x, p.y - u.y) <= rad) {
+          this.radioLinks.push({ x1: u.x, y1: u.y, x2: p.x, y2: p.y, faction: 'ally', isPlayer: false });
+        }
+      } else if (u.role === 'SUPPLY' && u.cargo > 5) {
+        const rad = 210;
+        for (let j = 0; j < this.units.length; j++) {
+          const ally = this.units[j];
+          if (ally === u || ally.dead || ally.faction !== u.faction) continue;
+          if (Math.hypot(ally.x - u.x, ally.y - u.y) <= rad && (ally.supply < 92 || ally.hp < ally.maxHp)) {
+            const transfer = Math.min(u.cargo, 48 * dt);
+            ally.supply = Math.min(100, ally.supply + transfer * 1.6);
+            ally.hp = Math.min(ally.maxHp, ally.hp + 18 * dt);
+            u.cargo = Math.max(0, u.cargo - transfer * 0.28);
+            this.supplyLinks.push({ x1: u.x, y1: u.y, x2: ally.x, y2: ally.y, faction: u.faction });
           }
+        }
+        if (u.faction === 'ally' && p.alive && Math.hypot(p.x - u.x, p.y - u.y) <= rad && p.hp < p.maxHp) {
+          p.hp = Math.min(p.maxHp, p.hp + 20 * dt);
+          this.supplyLinks.push({ x1: u.x, y1: u.y, x2: p.x, y2: p.y, faction: 'ally' });
         }
         if (u.cargo <= 8) u.returning = true;
+      } else if (u.role === 'SCOUT') {
+        // Scout recon radar spots enemies even around urban corners!
+        const reconR = 520 * this.op.weather.sightMult;
+        for (let j = 0; j < this.units.length; j++) {
+          const e = this.units[j];
+          if (e.dead || e.faction === u.faction) continue;
+          if (Math.hypot(e.x - u.x, e.y - u.y) <= reconR) {
+            e.spottedTimer = Math.max(e.spottedTimer, 3.5);
+          }
+        }
       }
     }
 
     // Player "Iron Wedge" Rally Aura
     p.rallyCount = 0;
     if (p.alive) {
-      const near = this.grid.query(p.x, p.y, p.rallyRadius, this.queryBuf);
-      for (let j = 0; j < near.length; j++) {
-        const u = near[j];
-        if (u.faction !== 'ally' || u.alt > 0) continue;
+      for (let j = 0; j < this.units.length; j++) {
+        const u = this.units[j];
+        if (u.dead || u.faction !== 'ally') continue;
+        if (Math.hypot(u.x - p.x, u.y - p.y) > p.rallyRadius) continue;
         const wasBroken = u.morale < 38;
         u.cmdLinked = true;
-        u.morale = Math.min(100, u.morale + 28 * dt);
-        u.ralliedTimer = Math.max(u.ralliedTimer, 1.5);
-        if (p.mods.has('repair_aura') && u.type !== 'inf') {
-          u.hp = Math.min(u.maxHp, u.hp + 9 * dt);
-          u.supply = Math.min(100, u.supply + 15 * dt);
+        u.morale = Math.min(100, u.morale + 30 * dt);
+        u.ralliedTimer = Math.max(u.ralliedTimer, 1.8);
+        if (p.mods.has('repair_aura')) {
+          u.hp = Math.min(u.maxHp, u.hp + 12 * dt);
+          u.supply = Math.min(100, u.supply + 18 * dt);
         }
         if (wasBroken && u.morale >= 38) {
           this.stats.rallies++;
-          this.grantXp(8);
+          this.grantXp(16);
+          this.cb.onEvent(`★ ${u.callsign} の士気を立て直した！`, 'ally', 1);
         }
-        if (p.rallyCount < 14) {
-          this.radioLinks.push({ x1: p.x, y1: p.y, x2: u.x, y2: u.y, faction: 'ally', isPlayer: true });
-        }
+        this.radioLinks.push({ x1: p.x, y1: p.y, x2: u.x, y2: u.y, faction: 'ally', isPlayer: true });
         p.rallyCount++;
       }
     }
@@ -691,57 +726,36 @@ export class GameSim {
       u.hitFlash = Math.max(0, u.hitFlash - dt * 5);
       u.reload = Math.max(0, u.reload - dt);
       u.ralliedTimer = Math.max(0, u.ralliedTimer - dt);
-      if (u.type === 'heli') u.rotorPhase += dt * 26;
+
+      if (u.roofBuilding && u.roofBuilding.destroyed) {
+        u.roofBuilding = null;
+        u.alt = 0;
+      }
 
       const isAlly = u.faction === 'ally';
       const homeHQ = isAlly ? this.op.allyHQ : this.op.enemyHQ;
       const targetHQ = isAlly ? this.op.enemyHQ : this.op.allyHQ;
+      const enemyFlag = isAlly ? this.flags.enemy : this.flags.ally;
+      const ownFlag = isAlly ? this.flags.ally : this.flags.enemy;
+      const isCarryingFlag = this.op.gameMode === 'CTF' && enemyFlag.carrier === u;
 
-      // === SUPPLY TRUCK AI ===
-      if (u.type === 'supply') {
-        let gx = homeHQ.x;
-        let gy = homeHQ.y;
-        if (u.returning) {
-          if (Math.hypot(u.x - homeHQ.x, u.y - homeHQ.y) < 130) {
-            u.cargo = 100;
-            u.returning = false;
-          }
-        } else {
-          // Drive toward the sector / frontline with lowest-supply friendlies
-          const sec = this.op.sectors[u.targetSector];
-          gx = sec ? sec.x : WORLD_SIZE * 0.5;
-          gy = sec ? sec.y + (isAlly ? 95 : -95) : WORLD_SIZE * 0.5;
-        }
-        // Rubble slowdown! Collapsing buildings onto roads jams enemy supply convoys!
-        const inRubble = this._isInRubble(u.x, u.y);
-        const rubbleMult = inRubble ? 0.34 : 1.0;
-        const desired = Math.atan2(gy - u.y, gx - u.x);
-        u.angle = this._turnToward(u.angle, desired, 3.0 * dt);
-        u.vx = Math.cos(u.angle) * u.speed * rubbleMult;
-        u.vy = Math.sin(u.angle) * u.speed * rubbleMult;
-        u.x = Math.max(70, Math.min(WORLD_SIZE - 70, u.x + u.vx * dt));
-        u.y = Math.max(70, Math.min(WORLD_SIZE - 70, u.y + u.vy * dt));
-        this._resolveBuildingCollision(u);
-        continue;
-      }
-
-      // Passive fuel/ammo drain for ground combat units
-      if (u.alt === 0) {
-        u.supply = Math.max(0, u.supply - 1.35 * drainMult * dt);
+      // Passive fuel/ammo drain
+      if (u.role !== 'SUPPLY') {
+        u.supply = Math.max(0, u.supply - 1.5 * drainMult * dt);
         if (!isAlly && u.supply < 25) lowAmmoEnemy++;
       }
 
       // Morale state
       if (!u.cmdLinked && u.hp < u.maxHp * 0.65) {
-        u.morale = Math.max(0, u.morale - 2.6 * this.op.directive.moraleMult * dt);
-      } else if (u.morale < 30) {
-        u.morale = Math.min(100, u.morale + 8.5 * dt);
+        u.morale = Math.max(0, u.morale - 3.2 * this.op.directive.moraleMult * dt);
+      } else if (u.morale < 32) {
+        u.morale = Math.min(100, u.morale + 6.5 * dt);
       }
 
-      if (u.morale < 24 && u.alt === 0 && u.type !== 'cmd') {
+      if (u.morale < 28 && u.role !== 'COMMAND') {
         u.state = 'ROUT';
         routedCount++;
-      } else if (u.morale < 42 && u.alt === 0) {
+      } else if (u.morale < 48) {
         u.state = 'SHAKEN';
       } else if (u.ralliedTimer > 0) {
         u.state = 'RALLIED';
@@ -749,46 +763,12 @@ export class GameSim {
         u.state = 'ADVANCE';
       }
 
-      // Fighter Jets (slowed slightly during heavy sandstorm)
-      if (u.type === 'jet') {
-        const stormAirMult = this.op.weather.id === 'SANDSTORM' ? 0.72 : 1.0;
-        const goalX = targetHQ.x + Math.sin(this.time * 0.4 + u.id) * 750;
-        const goalY = u.y < 200 ? WORLD_SIZE - 150 : u.y > WORLD_SIZE - 200 ? 150 : (isAlly ? 120 : WORLD_SIZE - 120);
-        const desired = Math.atan2(goalY - u.y, goalX - u.x);
-        u.angle = this._turnToward(u.angle, desired, 1.35 * dt);
-        u.vx = Math.cos(u.angle) * u.speed * stormAirMult;
-        u.vy = Math.sin(u.angle) * u.speed * stormAirMult;
-        u.x += u.vx * dt;
-        u.y += u.vy * dt;
-        if (u.x < 60 || u.x > WORLD_SIZE - 60 || u.y < 60 || u.y > WORLD_SIZE - 60) {
-          u.angle = Math.atan2(WORLD_SIZE * 0.5 - u.y, WORLD_SIZE * 0.5 - u.x);
-        }
-        if (u.reload <= 0 && this.sandstormPulse < 0.88) {
-          const near = this.grid.query(u.x, u.y, 330 * sightMult, this.queryBuf);
-          for (let j = 0; j < near.length; j++) {
-            const e = near[j];
-            if (e.faction !== u.faction) {
-              u.reload = u.fireCd;
-              const ang = Math.atan2(e.y - u.y, e.x - u.x);
-              this.bullets.push({
-                x: u.x, y: u.y,
-                vx: Math.cos(ang) * 460, vy: Math.sin(ang) * 460,
-                faction: u.faction, fromPlayer: false,
-                dmg: u.dmg, splash: 54, pierce: 0, antiAir: e.alt > 0,
-                life: 0.9, color: isAlly ? '#7dd3fc' : '#fb7185', size: 4,
-              });
-              break;
-            }
-          }
-        }
-        continue;
-      }
-
-      // Routing units flee toward home HQ
+      // Routing Muses retreat toward Home HQ (and dismount rooftops)
       if (u.state === 'ROUT') {
-        const fleeAng = Math.atan2(homeHQ.y - u.y, homeHQ.x - u.x) + Math.sin(this.time * 5 + u.id) * 0.35;
-        u.angle = this._turnToward(u.angle, fleeAng, 5 * dt);
-        const spd = u.speed * 1.25;
+        if (u.roofBuilding) { u.roofBuilding = null; u.alt = 0; }
+        const fleeAng = Math.atan2(homeHQ.y - u.y, homeHQ.x - u.x) + Math.sin(this.time * 4 + u.id) * 0.25;
+        u.angle = this._turnToward(u.angle, fleeAng, 4.5 * dt);
+        const spd = u.speed * 1.18;
         u.vx = Math.cos(u.angle) * spd;
         u.vy = Math.sin(u.angle) * spd;
         u.x = Math.max(70, Math.min(WORLD_SIZE - 70, u.x + u.vx * dt));
@@ -797,111 +777,192 @@ export class GameSim {
         continue;
       }
 
-      // Acquire nearest enemy
-      const searchR = u.range * 1.25 * sightMult;
-      const near = this.grid.query(u.x, u.y, searchR, this.queryBuf);
+      // Acquire nearest visible enemy (respects 2.5D building LOS unless Scout-spotted!)
+      const effRange = u.range * (u.alt > 20 ? 1.35 : 1.0);
+      const searchR = effRange * 1.35 * sightMult;
       let target = null;
       let bestDist = 999999;
-      for (let j = 0; j < near.length; j++) {
-        const e = near[j];
-        if (e.faction === u.faction || e.dead) continue;
-        if (u.type === 'inf' && e.alt > 50) continue;
+      for (let j = 0; j < this.units.length; j++) {
+        const e = this.units[j];
+        if (e.dead || e.faction === u.faction) continue;
         const d = Math.hypot(e.x - u.x, e.y - u.y);
+        if (d > searchR) continue;
+        const hasLos = this.hasLineOfSight(u.x, u.y, u.alt, e.x, e.y, e.alt);
+        if (!hasLos && e.spottedTimer <= 0) continue;
         if (d < bestDist) { bestDist = d; target = e; }
       }
       if (!isAlly && this.player.alive) {
         const dp = Math.hypot(this.player.x - u.x, this.player.y - u.y);
-        if (dp < searchR && dp < bestDist * 1.1) { bestDist = dp; target = this.player; }
+        if (dp < searchR && dp < bestDist * 1.05 && this.hasLineOfSight(u.x, u.y, u.alt, this.player.x, this.player.y, this.player.alt)) {
+          bestDist = dp;
+          target = this.player;
+        }
       }
-      const dHQ = Math.hypot(targetHQ.x - u.x, targetHQ.y - u.y);
-      if (dHQ < u.range * 1.1 && dHQ < bestDist) { target = targetHQ; bestDist = dHQ; }
+      if (this.op.gameMode !== 'CTF') {
+        const dHQ = Math.hypot(targetHQ.x - u.x, targetHQ.y - u.y);
+        if (dHQ < effRange * 1.1 && dHQ < bestDist) { target = targetHQ; bestDist = dHQ; }
+      }
 
-      const sec = this.op.sectors[u.targetSector];
+      // Role-specific Tactical Goal Selection
       let goalX = targetHQ.x;
       let goalY = targetHQ.y;
-      if (this.op.gameMode === 'CTF') {
-        const enemyFlag = isAlly ? this.flags.enemy : this.flags.ally;
-        const ownFlag = isAlly ? this.flags.ally : this.flags.enemy;
-        if (enemyFlag.carrier === u) {
-          // Sprint straight back to home HQ with the stolen flag!
+      let wantHold = false;
+
+      if (isCarryingFlag) {
+        // Sprint straight back to Home HQ with the enemy flag!
+        if (u.roofBuilding) { u.roofBuilding = null; u.alt = 0; }
+        goalX = homeHQ.x;
+        goalY = homeHQ.y;
+      } else if (u.role === 'SUPPLY') {
+        if (u.returning) {
           goalX = homeHQ.x;
           goalY = homeHQ.y;
-        } else if (ownFlag.state !== 'HOME' && u.id % 2 === 0) {
-          // Intercept enemy flag carrier or recover dropped own flag
-          goalX = ownFlag.x;
-          goalY = ownFlag.y;
-        } else if (enemyFlag.state !== 'CARRIED') {
-          // Push to steal the enemy flag!
-          goalX = enemyFlag.x;
-          goalY = enemyFlag.y;
+          if (Math.hypot(u.x - homeHQ.x, u.y - homeHQ.y) < 140) {
+            u.cargo = 100;
+            u.returning = false;
+          }
+        } else {
+          // Seek lowest HP/supply teammate (or allied flag carrier)
+          let neediest = null, needScore = -1;
+          for (const a of this.units) {
+            if (a === u || a.dead || a.faction !== u.faction) continue;
+            const sc = (1 - a.hp / a.maxHp) * 100 + (100 - a.supply) * 0.7 + (enemyFlag.carrier === a ? 80 : 0);
+            if (sc > needScore) { needScore = sc; neediest = a; }
+          }
+          if (isAlly && this.player.alive && (1 - this.player.hp / this.player.maxHp) * 110 > needScore) {
+            neediest = this.player;
+          }
+          if (neediest) {
+            goalX = neediest.x;
+            goalY = neediest.y + (isAlly ? 70 : -70);
+          } else {
+            goalX = WORLD_SIZE * 0.5;
+            goalY = isAlly ? WORLD_SIZE * 0.62 : WORLD_SIZE * 0.38;
+          }
+        }
+      } else if (u.role === 'OVERWATCH') {
+        // Claim an intact tall rooftop near the midfield!
+        if (u.roofBuilding && !u.roofBuilding.destroyed) {
+          goalX = u.roofBuilding.x;
+          goalY = u.roofBuilding.y;
+          wantHold = true;
+        } else {
+          let bestB = null, bestScore = 999999;
+          for (const b of this.op.buildings) {
+            if (b.destroyed || !b.hasRooftop) continue;
+            const dMid = Math.abs(b.y - WORLD_SIZE * 0.5) * 1.1 + Math.hypot(b.x - u.x, b.y - u.y) * 0.7;
+            if (dMid < bestScore) { bestScore = dMid; bestB = b; }
+          }
+          if (bestB) {
+            goalX = bestB.rampX;
+            goalY = bestB.rampY;
+            if (Math.hypot(u.x - bestB.rampX, u.y - bestB.rampY) < 42) {
+              u.roofBuilding = bestB;
+              u.x = bestB.x;
+              u.y = bestB.y;
+              u.alt = bestB.roofAlt;
+              this.cb.onEvent(`🎯 ${u.callsign} がビル屋上（高所）へ展開！`, isAlly ? 'ally' : 'enemy', 1);
+            }
+          }
+        }
+      } else if (this.op.gameMode === 'CTF') {
+        if (u.role === 'SCOUT') {
+          // Scout prioritizes stealing the enemy flag or intercepting enemy carrier
+          if (ownFlag.state === 'CARRIED' && Math.hypot(ownFlag.x - u.x, ownFlag.y - u.y) < 750) {
+            goalX = ownFlag.x; goalY = ownFlag.y;
+          } else if (enemyFlag.state !== 'CARRIED') {
+            goalX = enemyFlag.x; goalY = enemyFlag.y;
+          } else {
+            goalX = enemyFlag.x; goalY = enemyFlag.y; // Escort allied carrier
+          }
+        } else if (u.role === 'COMMAND') {
+          // Commander escorts flag carrier or holds midfield to buff squad
+          if (enemyFlag.state === 'CARRIED' && enemyFlag.carrier) {
+            goalX = enemyFlag.carrier.x;
+            goalY = enemyFlag.carrier.y + (isAlly ? 65 : -65);
+          } else if (ownFlag.state !== 'HOME') {
+            goalX = ownFlag.x; goalY = ownFlag.y;
+          } else {
+            goalX = WORLD_SIZE * 0.5;
+            goalY = isAlly ? WORLD_SIZE * 0.56 : WORLD_SIZE * 0.44;
+          }
+        } else {
+          // Assault pushes for enemy flag or defends dropped own flag
+          if (ownFlag.state !== 'HOME') {
+            goalX = ownFlag.x; goalY = ownFlag.y;
+          } else {
+            goalX = enemyFlag.x; goalY = enemyFlag.y;
+          }
         }
       } else {
+        // Conquest mode
+        const sec = this.op.sectors[u.targetSector];
         if (sec && sec.owner !== u.faction) { goalX = sec.x; goalY = sec.y; }
-        if (u.type === 'cmd') goalY += isAlly ? 110 : -110;
+        if (u.role === 'COMMAND') goalY += isAlly ? 95 : -95;
       }
 
       let desiredAng = Math.atan2(goalY - u.y, goalX - u.x);
-      let moveFactor = 1.0;
-      if (target) {
+      let moveFactor = wantHold ? 0.0 : 1.0;
+      if (target && !isCarryingFlag && !wantHold && u.role !== 'SUPPLY') {
         const tAng = Math.atan2(target.y - u.y, target.x - u.x);
-        desiredAng = tAng;
-        moveFactor = bestDist <= u.range * 0.85 ? (u.type === 'heli' ? 0.55 : 0.15) : 0.85;
-      }
-
-      // Crowd separation
-      if (u.alt === 0) {
-        let sepX = 0, sepY = 0;
-        const close = this.grid.query(u.x, u.y, u.radius * 2.4, this.queryBuf);
-        for (let j = 0; j < close.length && j < 8; j++) {
-          const o = close[j];
-          if (o === u || o.alt > 0) continue;
-          const dx = u.x - o.x;
-          const dy = u.y - o.y;
-          const d2 = dx * dx + dy * dy;
-          const minD = u.radius + o.radius;
-          if (d2 > 0.1 && d2 < minD * minD) {
-            const d = Math.sqrt(d2);
-            sepX += (dx / d) * 35;
-            sepY += (dy / d) * 35;
-          }
+        if (bestDist <= effRange * 0.85 && this.hasLineOfSight(u.x, u.y, u.alt, target.x, target.y, target.alt || 0)) {
+          desiredAng = tAng;
+          moveFactor = u.role === 'SCOUT' ? 0.65 : 0.25;
         }
-        u.x += sepX * dt;
-        u.y += sepY * dt;
+      } else if (wantHold && target) {
+        desiredAng = Math.atan2(target.y - u.y, target.x - u.x);
       }
 
-      const lowSupply = u.alt === 0 && u.supply < 25;
-      const spdMult = (u.state === 'RALLIED' ? 1.25 : u.state === 'SHAKEN' ? 0.65 : 1.0) * (lowSupply ? 0.72 : 1.0);
-      u.angle = this._turnToward(u.angle, desiredAng, (u.type === 'inf' ? 7 : 3.2) * dt);
-      u.vx = Math.cos(u.angle) * u.speed * moveFactor * spdMult;
-      u.vy = Math.sin(u.angle) * u.speed * moveFactor * spdMult;
-      u.x = Math.max(65, Math.min(WORLD_SIZE - 65, u.x + u.vx * dt));
-      u.y = Math.max(65, Math.min(WORLD_SIZE - 65, u.y + u.vy * dt));
-      if (u.alt === 0) this._resolveBuildingCollision(u);
+      // Rubble roadblock slowdown! (Severely slows Supply Muses!)
+      const inRubble = u.alt === 0 && this._isInRubble(u.x, u.y);
+      const rubbleMult = inRubble ? (u.role === 'SUPPLY' ? 0.28 : 0.55) : 1.0;
+      const lowSupply = u.role !== 'SUPPLY' && u.supply < 25;
+      const carrierSpd = isCarryingFlag ? (u.cmdLinked ? 1.12 : 0.96) : 1.0;
+      const spdMult = (u.state === 'RALLIED' ? 1.2 : u.state === 'SHAKEN' ? 0.68 : 1.0) * (lowSupply ? 0.72 : 1.0) * rubbleMult * carrierSpd;
 
-      // Fire at target
-      if (target && bestDist <= u.range * sightMult && u.reload <= 0) {
-        const supplyRof = lowSupply ? 2.0 : 1.0;
-        const rofMult = (u.state === 'RALLIED' ? 0.72 : u.cmdLinked ? 0.8 : u.state === 'SHAKEN' ? 1.5 : 1.0) * supplyRof;
-        u.reload = u.fireCd * rofMult * (0.85 + Math.random() * 0.3);
-        if (u.alt === 0) u.supply = Math.max(0, u.supply - (u.type === 'inf' ? 3.5 : 7.5) * drainMult);
+      u.angle = this._turnToward(u.angle, desiredAng, 3.8 * dt);
+      if (!wantHold) {
+        u.vx = Math.cos(u.angle) * u.speed * moveFactor * spdMult;
+        u.vy = Math.sin(u.angle) * u.speed * moveFactor * spdMult;
+        u.x = Math.max(70, Math.min(WORLD_SIZE - 70, u.x + u.vx * dt));
+        u.y = Math.max(70, Math.min(WORLD_SIZE - 70, u.y + u.vy * dt));
+        if (u.alt === 0) this._resolveBuildingCollision(u);
+      }
 
-        const ang = Math.atan2(target.y - u.y, target.x - u.x) + (Math.random() - 0.5) * (u.state === 'SHAKEN' ? 0.25 : 0.08);
-        const bSpd = u.type === 'inf' ? 370 : 480;
-        this.bullets.push({
-          x: u.x + Math.cos(ang) * (u.radius + 4),
-          y: u.y + Math.sin(ang) * (u.radius + 4),
-          vx: Math.cos(ang) * bSpd,
-          vy: Math.sin(ang) * bSpd,
-          faction: u.faction,
-          fromPlayer: false,
-          dmg: u.dmg,
-          splash: u.type === 'tank' || u.type === 'heli' ? 22 : 0,
-          pierce: 0,
-          antiAir: target.alt > 0,
-          life: (u.range / bSpd) * 1.15,
-          color: isAlly ? '#60a5fa' : '#f87171',
-          size: u.type === 'inf' ? 2.0 : 3.2,
-        });
+      // Fire at target ONLY if Line of Sight is clear (or Assault demolishing blocking building!)
+      if (target && bestDist <= effRange * sightMult && u.reload <= 0) {
+        const hasLos = this.hasLineOfSight(u.x, u.y, u.alt, target.x, target.y, target.alt || 0);
+        if (hasLos || u.role === 'ASSAULT') {
+          const supplyRof = lowSupply ? 1.9 : 1.0;
+          const rofMult = (u.state === 'RALLIED' ? 0.75 : u.cmdLinked ? 0.82 : u.state === 'SHAKEN' ? 1.45 : 1.0) * supplyRof;
+          u.reload = u.fireCd * rofMult * (0.9 + Math.random() * 0.2);
+          if (u.role !== 'SUPPLY') u.supply = Math.max(0, u.supply - 6.5 * drainMult);
+
+          const ang = Math.atan2(target.y - u.y, target.x - u.x) + (Math.random() - 0.5) * (u.state === 'SHAKEN' ? 0.22 : 0.06);
+          const bSpd = u.role === 'OVERWATCH' ? 620 : 510;
+          const highGroundMult = u.alt > 20 ? 1.25 : 1.0;
+          const spotMult = target.spottedTimer > 0 ? 1.2 : 1.0;
+          this.bullets.push({
+            x: u.x + Math.cos(ang) * (u.radius + 5),
+            y: u.y + Math.sin(ang) * (u.radius + 5),
+            z: u.alt + 12,
+            vx: Math.cos(ang) * bSpd,
+            vy: Math.sin(ang) * bSpd,
+            faction: u.faction,
+            fromPlayer: false,
+            shooterName: u.callsign,
+            shooterRef: u,
+            fromRoof: u.alt > 20,
+            bldgDmgMult: u.role === 'ASSAULT' ? 1.7 : 1.0,
+            dmg: Math.round(u.dmg * highGroundMult * spotMult),
+            splash: u.role === 'ASSAULT' ? 32 : 16,
+            pierce: 0,
+            antiAir: false,
+            life: (effRange / bSpd) * 1.15,
+            color: u.alt > 20 ? '#fde047' : (isAlly ? '#60a5fa' : '#f87171'),
+            size: u.role === 'ASSAULT' ? 4.2 : 3.4,
+          });
+        }
       }
     }
 
@@ -911,17 +972,15 @@ export class GameSim {
   }
 
   _resolveBuildingCollision(u) {
-    const ux = u.x;
-    const uy = u.y;
     const ur = u.radius;
     const bldgs = this.op.buildings;
     for (let i = 0; i < bldgs.length; i++) {
       const b = bldgs[i];
       if (b.destroyed) continue;
       const minD = ur + b.radius;
-      const dx = ux - b.x;
+      const dx = u.x - b.x;
       if (dx > minD || dx < -minD) continue;
-      const dy = uy - b.y;
+      const dy = u.y - b.y;
       if (dy > minD || dy < -minD) continue;
       const d2 = dx * dx + dy * dy;
       if (d2 < minD * minD && d2 > 0.01) {
@@ -951,68 +1010,98 @@ export class GameSim {
   }
 
   _updateCTF(dt) {
-    // Sync carried flag position & handle pickup / drop / return / capture!
     for (const flagSide of ['ally', 'enemy']) {
       const f = this.flags[flagSide];
       const enemySide = flagSide === 'ally' ? 'enemy' : 'ally';
       const enemyHQ = enemySide === 'ally' ? this.op.allyHQ : this.op.enemyHQ;
 
       if (f.state === 'CARRIED') {
+        f.dropTimer = 0;
         const c = f.carrier;
         const alive = c === this.player ? c.alive : (c && !c.dead);
         if (!alive) {
           f.state = 'DROPPED';
           f.carrier = null;
-          this.cb.onEvent(`🚩 ${flagSide === 'ally' ? 'BLUE' : 'RED'}フラッグが戦場に落下！`, enemySide === 'ally' ? 'enemy' : 'ally');
+          f.dropTimer = 18.0;
+          this.cb.onEvent(`🚩 ${flagSide === 'ally' ? '自陣BLUE' : '敵陣RED'}フラッグが落下！（18秒で自動帰還）`, enemySide === 'ally' ? 'enemy' : 'ally', 3);
         } else {
           f.x = c.x;
           f.y = c.y;
           // Check capture at carrier's home base!
-          if (Math.hypot(f.x - enemyHQ.x, f.y - enemyHQ.y) < 120) {
+          if (Math.hypot(f.x - enemyHQ.x, f.y - enemyHQ.y) < 135) {
             this.flagScore[enemySide]++;
             f.state = 'HOME';
             f.carrier = null;
             f.x = f.homeX;
             f.y = f.homeY;
             this.cb.onSfx('levelup');
-            const carrierName = c === this.player ? 'プレイヤー' : (c.callsign || `${enemySide.toUpperCase()}戦車`);
-            if (c === this.player) this.grantXp(120);
+            // Huge ticket & morale swing on Flag Capture!
+            if (enemySide === 'ally') {
+              this.allyTickets = Math.min(this.maxAllyTickets, this.allyTickets + 120);
+              this.enemyTickets = Math.max(0, this.enemyTickets - 120);
+            } else {
+              this.enemyTickets = Math.min(this.maxEnemyTickets, this.enemyTickets + 120);
+              this.allyTickets = Math.max(0, this.allyTickets - 120);
+            }
+            for (const u of this.units) {
+              if (u.dead) continue;
+              if (u.faction === enemySide) u.morale = Math.min(100, u.morale + 40);
+              else u.morale = Math.max(0, u.morale - 30);
+            }
+            const carrierName = c === this.player ? this.player.name : (c.callsign || 'Muse');
+            if (c === this.player) {
+              this.stats.flagCaptures++;
+              this.grantXp(150);
+            } else if (enemySide === 'ally') {
+              this.grantXp(60);
+            }
             this.cb.onEvent(
-              `🚩 フラッグ奪還成功！！ ${carrierName} が敵フラッグを持ち帰った！（BLUE ${this.flagScore.ally} - ${this.flagScore.enemy} RED）`,
-              enemySide === 'ally' ? 'ally' : 'enemy'
+              `🚩 フラッグ奪還！！ ${carrierName} が持ち帰った！（BLUE ${this.flagScore.ally} - ${this.flagScore.enemy} RED / チケット+120）`,
+              enemySide === 'ally' ? 'ally' : 'enemy',
+              3
             );
           }
         }
       } else {
-        // HOME or DROPPED: check if enemy picks it up, or friendly returns a dropped flag
-        if (flagSide === 'enemy' && this.player.alive && Math.hypot(this.player.x - f.x, this.player.y - f.y) < 46) {
+        if (f.state === 'DROPPED') {
+          f.dropTimer -= dt;
+          if (f.dropTimer <= 0) {
+            f.state = 'HOME';
+            f.x = f.homeX;
+            f.y = f.homeY;
+            this.cb.onEvent(`🛡 ${flagSide === 'ally' ? '自陣BLUE' : '敵陣RED'}フラッグが自陣へ自動帰還`, flagSide === 'ally' ? 'ally' : 'enemy', 2);
+            continue;
+          }
+        }
+        // Player pickup / return
+        if (flagSide === 'enemy' && this.player.alive && this.player.alt === 0 && Math.hypot(this.player.x - f.x, this.player.y - f.y) < 52) {
           f.state = 'CARRIED';
           f.carrier = this.player;
-          this.cb.onEvent('🚩 敵REDフラッグを奪取！自陣BLUE HQへ持ち帰れ！', 'ally');
+          this.cb.onEvent('🚩 敵REDフラッグを奪取！自陣BLUE HQへ持ち帰れ！', 'ally', 3);
           continue;
         }
-        if (flagSide === 'ally' && f.state === 'DROPPED' && this.player.alive && Math.hypot(this.player.x - f.x, this.player.y - f.y) < 46) {
+        if (flagSide === 'ally' && f.state === 'DROPPED' && this.player.alive && this.player.alt === 0 && Math.hypot(this.player.x - f.x, this.player.y - f.y) < 52) {
           f.state = 'HOME';
           f.x = f.homeX;
           f.y = f.homeY;
-          this.grantXp(40);
-          this.cb.onEvent('🛡 味方BLUEフラッグを自陣へ回収！', 'ally');
+          this.stats.flagReturns++;
+          this.grantXp(45);
+          this.cb.onEvent('🛡 味方BLUEフラッグを自陣へ回収！', 'ally', 2);
           continue;
         }
-        const near = this.grid.query(f.x, f.y, 44, this.queryBuf);
-        for (const u of near) {
-          if (u.dead || u.alt > 0 || u.type === 'supply' || u.state === 'ROUT') continue;
-          if (u.faction === enemySide && (u.type === 'tank' || u.type === 'cmd')) {
+        for (const u of this.units) {
+          if (u.dead || u.alt > 0 || u.role === 'SUPPLY' || u.state === 'ROUT') continue;
+          if (Math.hypot(u.x - f.x, u.y - f.y) > 48) continue;
+          if (u.faction === enemySide) {
             f.state = 'CARRIED';
             f.carrier = u;
-            const label = u.callsign || (enemySide === 'ally' ? 'BLUE戦車' : 'RED戦車');
-            this.cb.onEvent(`🚩 ${label} が${flagSide === 'ally' ? '味方BLUE' : '敵RED'}フラッグを奪取！`, enemySide === 'ally' ? 'ally' : 'enemy');
+            this.cb.onEvent(`🚩 ${u.callsign} [${u.roleLabel}] が${flagSide === 'ally' ? '味方BLUE' : '敵RED'}フラッグを奪取！`, enemySide === 'ally' ? 'ally' : 'enemy', 3);
             break;
           } else if (u.faction === flagSide && f.state === 'DROPPED') {
             f.state = 'HOME';
             f.x = f.homeX;
             f.y = f.homeY;
-            this.cb.onEvent(`🛡 ${flagSide === 'ally' ? 'BLUE' : 'RED'}フラッグが自陣へ帰還！`, flagSide === 'ally' ? 'ally' : 'enemy');
+            this.cb.onEvent(`🛡 ${u.callsign} が${flagSide === 'ally' ? 'BLUE' : 'RED'}フラッグを回収！`, flagSide === 'ally' ? 'ally' : 'enemy', 2);
             break;
           }
         }
@@ -1030,22 +1119,25 @@ export class GameSim {
       if (b.life <= 0 || b.x < 0 || b.x > WORLD_SIZE || b.y < 0 || b.y > WORLD_SIZE) continue;
 
       let hit = false;
+      const bz = b.z || 12;
 
       if (!b.antiAir) {
         for (let j = 0; j < this.op.buildings.length; j++) {
           const bldg = this.op.buildings[j];
           if (bldg.destroyed) continue;
+          // High-ground shots fly OVER lower buildings & roofs they originated from!
+          if (bz > (bldg.roofAlt || 34) + 6) continue;
           const dx = b.x - bldg.x;
           const dy = b.y - bldg.y;
           if (dx * dx + dy * dy < bldg.radius * bldg.radius) {
-            const bDmg = b.fromPlayer && this.player.mods.has('he_demo') ? b.dmg * 1.85 : b.dmg * 0.85;
-            this.damageBuilding(bldg, bDmg, b.fromPlayer);
+            const bDmg = (b.fromPlayer && this.player.mods.has('he_demo') ? b.dmg * 1.9 : b.dmg * 0.95) * (b.bldgDmgMult || 1.0);
+            this.damageBuilding(bldg, bDmg, b.fromPlayer, b.shooterName);
             if (b.pierce > 0) b.pierce--;
             else hit = true;
             break;
           }
         }
-        if (!hit && this.op.obstacles) {
+        if (!hit && bz < 26 && this.op.obstacles) {
           for (let j = 0; j < this.op.obstacles.length; j++) {
             const o = this.op.obstacles[j];
             if (o.destroyed) continue;
@@ -1070,7 +1162,7 @@ export class GameSim {
         }
       }
 
-      if (!hit) {
+      if (!hit && this.op.gameMode !== 'CTF') {
         const enemyHQ = b.faction === 'ally' ? this.op.enemyHQ : this.op.allyHQ;
         if (Math.hypot(b.x - enemyHQ.x, b.y - enemyHQ.y) < enemyHQ.radius) {
           enemyHQ.hp = Math.max(0, enemyHQ.hp - b.dmg);
@@ -1081,39 +1173,43 @@ export class GameSim {
 
       if (!hit && b.faction === 'enemy' && this.player.alive) {
         if (Math.hypot(b.x - this.player.x, b.y - this.player.y) < this.player.radius + 4) {
-          const taken = this.player.mods.has('dozer_ram') ? b.dmg * 0.8 : b.dmg;
+          // High-ground hull-down cover reduces incoming ground fire by 25%
+          const roofCover = this.player.alt > 20 && !b.fromRoof ? 0.75 : 1.0;
+          const taken = (this.player.mods.has('dozer_ram') ? b.dmg * 0.8 : b.dmg) * roofCover;
           this.player.hp -= taken;
           this.screenShake = Math.max(this.screenShake, 3);
           this.spawnParticle(b.x, b.y, '#f87171', 0.25, 8, 1);
           if (this.player.hp <= 0) {
             this.player.alive = false;
-            this.player.respawnTimer = 4.5;
-            this.allyTickets = Math.max(0, this.allyTickets - 25);
+            this.player.alt = 0;
+            this.player.roofBuilding = null;
+            this.player.respawnTimer = 6.0;
+            this.allyTickets = Math.max(0, this.allyTickets - 20);
             this.spawnExplosion(this.player.x, this.player.y, 46, '#f97316');
             this.screenShake = 14;
             this.cb.onSfx('explosion', 1.4);
             this.cb.onRumble(0.85, 280);
-            this.cb.onEvent('自車撃破！緊急再出撃まで 4.5秒（自軍チケット -25）', 'enemy');
+            this.cb.onEvent(`💀 ${b.shooterName || '敵Muse'} に撃破された！6秒後に再出撃（チケット -20）`, 'enemy', 2);
           }
           hit = true;
         }
       }
 
       if (!hit) {
-        const near = this.grid.query(b.x, b.y, 28, this.queryBuf);
-        for (let j = 0; j < near.length; j++) {
-          const u = near[j];
+        for (let j = 0; j < this.units.length; j++) {
+          const u = this.units[j];
           if (u.dead || u.faction === b.faction) continue;
-          if (b.antiAir && u.alt === 0) continue;
-          if (!b.antiAir && u.alt > 20 && !b.fromPlayer) continue;
           if (Math.hypot(b.x - u.x, b.y - u.y) < u.radius + b.size + 4) {
             let dmg = b.dmg;
-            if (b.fromPlayer && (u.type === 'cmd' || u.type === 'supply')) {
+            // High-ground hull-down cover reduces incoming ground fire by 25%
+            if (u.alt > 20 && !b.fromRoof) dmg *= 0.75;
+            if (b.fromPlayer && (u.role === 'COMMAND' || u.role === 'SUPPLY')) {
               if (this.player.mods.has('ap_pierce')) dmg *= 1.4;
               if (this.player.mods.has('recon_drone')) dmg *= 1.35;
             }
-            this.damageUnit(u, dmg, b.fromPlayer);
-            if (b.splash > 0) this._applySplash(b.x, b.y, b.splash, b.dmg * 0.65, b.faction, b.fromPlayer);
+            if (b.fromPlayer) this.stats.damageDealt += Math.round(dmg);
+            this.damageUnit(u, dmg, b.fromPlayer, b.shooterName, b.shooterRef, b.fromRoof);
+            if (b.splash > 0) this._applySplash(b.x, b.y, b.splash, b.dmg * 0.55, b.faction, b.fromPlayer, b.shooterName, b.shooterRef);
             if (b.pierce > 0) b.pierce--;
             else { hit = true; break; }
           }
@@ -1125,24 +1221,25 @@ export class GameSim {
     this.bullets.length = w;
   }
 
-  _applySplash(x, y, radius, dmg, faction, fromPlayer) {
+  _applySplash(x, y, radius, dmg, faction, fromPlayer, shooterName, shooterRef) {
     this.spawnExplosion(x, y, radius * 0.55, '#fb923c');
     if (radius > 45) this.op.stampCrater(x, y, radius * 0.35, false);
-    const near = this.grid.query(x, y, radius, this.queryBuf);
-    for (let i = 0; i < near.length; i++) {
-      const u = near[i];
-      if (u.dead || u.faction === faction || u.alt > 20) continue;
-      this.damageUnit(u, dmg, fromPlayer);
-      u.morale = Math.max(0, u.morale - 12 * this.op.directive.moraleMult);
+    for (let i = 0; i < this.units.length; i++) {
+      const u = this.units[i];
+      if (u.dead || u.faction === faction) continue;
+      if (Math.hypot(u.x - x, u.y - y) <= radius) {
+        this.damageUnit(u, dmg, fromPlayer, shooterName, shooterRef, false);
+        u.morale = Math.max(0, u.morale - 10 * this.op.directive.moraleMult);
+      }
     }
   }
 
-  damageBuilding(bldg, dmg, fromPlayer) {
+  damageBuilding(bldg, dmg, fromPlayer, shooterName = '') {
     if (bldg.destroyed) return;
     bldg.hp -= dmg;
     this.spawnParticle(
-      bldg.x + (Math.random() - 0.5) * 30,
-      bldg.y + (Math.random() - 0.5) * 30,
+      bldg.x + (Math.random() - 0.5) * 40,
+      bldg.y + (Math.random() - 0.5) * 40,
       '#cbd5e1', 0.45, 9, 1
     );
     if (bldg.hp <= 0) {
@@ -1150,88 +1247,105 @@ export class GameSim {
       bldg.hp = 0;
       this.stats.buildingsDestroyed++;
       this.op.stampCrater(bldg.x, bldg.y, bldg.radius * 1.15, true);
-      this.spawnExplosion(bldg.x, bldg.y, 64, '#f97316');
+      this.spawnExplosion(bldg.x, bldg.y, 78, '#f97316');
       if (fromPlayer) {
-        this.screenShake = Math.max(this.screenShake, 10);
-        this.cb.onSfx('explosion', 1.3);
+        this.screenShake = Math.max(this.screenShake, 11);
+        this.cb.onSfx('explosion', 1.35);
         this.cb.onRumble(0.55, 160);
-        this.grantXp(16);
+        this.grantXp(22);
       }
-      const shockR = fromPlayer && this.player.mods.has('rubble_shock') ? 230 : 110;
-      const shockMorale = fromPlayer && this.player.mods.has('rubble_shock') ? 60 : 20;
-      const near = this.grid.query(bldg.x, bldg.y, shockR, this.queryBuf);
-      for (const u of near) {
-        if (u.alt > 0) continue;
-        if (fromPlayer && u.faction === 'enemy') {
-          u.morale = Math.max(0, u.morale - shockMorale * this.op.directive.moraleMult);
-          if (this.player.mods.has('rubble_shock')) this.damageUnit(u, 45, true);
+      // Drop & damage anyone standing on this building's rooftop!
+      if (this.player.alive && this.player.roofBuilding === bldg) {
+        this.player.roofBuilding = null;
+        this.player.alt = 0;
+        this.player.hp = Math.max(10, this.player.hp - 75);
+        this.cb.onEvent('⚠ ビル崩壊！屋上から転落し大ダメージ！', 'enemy', 2);
+      }
+      for (const u of this.units) {
+        if (u.dead) continue;
+        if (u.roofBuilding === bldg) {
+          u.roofBuilding = null;
+          u.alt = 0;
+          u.morale = Math.max(0, u.morale - 50);
+          this.damageUnit(u, 90, fromPlayer, shooterName || 'ビル崩壊');
+          this.cb.onEvent(`💥 ビル崩壊！屋上の ${u.callsign} が転落＆大ダメージ！`, u.faction === 'enemy' ? 'ally' : 'enemy', 2);
+        } else if (fromPlayer && u.faction === 'enemy' && Math.hypot(u.x - bldg.x, u.y - bldg.y) < (this.player.mods.has('rubble_shock') ? 240 : 120)) {
+          u.morale = Math.max(0, u.morale - (this.player.mods.has('rubble_shock') ? 55 : 22) * this.op.directive.moraleMult);
+          if (this.player.mods.has('rubble_shock')) this.damageUnit(u, 45, true, this.player.name);
         }
       }
-      if (fromPlayer && this.player.mods.has('rubble_shock')) {
-        this.cb.onEvent('建物崩壊ショック波！瓦礫で補給路を塞ぎ敵部隊が混乱！', 'ally');
+      if (fromPlayer) {
+        this.cb.onEvent('🏚 大型ビル崩壊！瓦礫が通りを塞ぎ補給路を遮断！', 'ally', 2);
       }
     }
   }
 
-  damageUnit(u, dmg, fromPlayer) {
+  damageUnit(u, dmg, fromPlayer, shooterName = '', shooterRef = null, fromRoof = false) {
     if (u.dead) return;
     u.hp -= dmg;
     u.hitFlash = 1.0;
-    u.morale = Math.max(0, u.morale - 6 * this.op.directive.moraleMult);
+    u.morale = Math.max(0, u.morale - 7 * this.op.directive.moraleMult);
 
     if (u.hp <= 0) {
       u.dead = true;
+      u.roofBuilding = null;
+      u.alt = 0;
       const isAlly = u.faction === 'ally';
-      const ticketCost = u.type === 'cmd' ? 14 : u.type === 'supply' ? 10 : u.type === 'inf' ? 1 : 4;
+      const ticketCost = u.role === 'COMMAND' ? 25 : u.role === 'SUPPLY' ? 18 : 15;
       if (isAlly) this.allyTickets = Math.max(0, this.allyTickets - ticketCost);
       else this.enemyTickets = Math.max(0, this.enemyTickets - ticketCost);
 
-      this.spawnExplosion(u.x, u.y, u.type === 'inf' ? 14 : u.type === 'cmd' || u.type === 'supply' ? 58 : 32, isAlly ? '#38bdf8' : '#fb923c');
+      // Schedule Muse respawn after 11s so every kill creates a real 5v4 power play!
+      this.respawnQueue.push({
+        role: u.role,
+        faction: u.faction,
+        name: u.callsign,
+        timer: 11.0,
+      });
+
+      if (shooterRef) shooterRef.kills = (shooterRef.kills || 0) + 1;
+
+      this.spawnExplosion(u.x, u.y, u.role === 'COMMAND' || u.role === 'SUPPLY' ? 62 : 38, isAlly ? '#38bdf8' : '#fb923c');
 
       if (!isAlly) {
+        this.stats.teamKills++;
         if (fromPlayer) {
           this.stats.kills++;
-          this.grantXp(u.type === 'cmd' ? 65 : u.type === 'supply' ? 50 : u.type === 'inf' ? 8 : 24);
-          if (u.alt > 0 && this.player.mods.has('auto_aa')) {
-            for (const a of this.units) if (a.faction === 'ally') a.morale = Math.min(100, a.morale + 18);
-            this.cb.onEvent('敵航空機を撃墜！制空リンクで味方全軍の士気上昇！', 'ally');
-          }
+          if (fromRoof) this.stats.rooftopKills++;
+          this.grantXp(u.role === 'COMMAND' ? 75 : u.role === 'SUPPLY' ? 60 : 42);
         } else if (this.player.alive && Math.hypot(u.x - this.player.x, u.y - this.player.y) < this.player.rallyRadius) {
-          this.grantXp(this.player.mods.has('flagship') ? 10 : 4);
+          this.grantXp(this.player.mods.has('flagship') ? 22 : 12);
         }
       }
 
-      // === EMERGENT EVENT 1: SUPPLY TRUCK COOK-OFF EXPLOSION ===
-      if (u.type === 'supply') {
+      const killerLabel = fromPlayer ? this.player.name : (shooterName || (isAlly ? '敵Muse' : '味方Muse'));
+
+      // === EMERGENT EVENT 1: SUPPLY MUSE COOK-OFF ===
+      if (u.role === 'SUPPLY') {
         if (!isAlly && fromPlayer) this.stats.supplyKills++;
         this.spawnExplosion(u.x, u.y, 92, '#facc15');
-        const near = this.grid.query(u.x, u.y, 180, this.queryBuf);
-        for (const o of near) {
-          if (o.dead || o.alt > 0) continue;
-          if (o.faction === u.faction) {
+        for (const o of this.units) {
+          if (o.dead || o.faction !== u.faction) continue;
+          if (Math.hypot(o.x - u.x, o.y - u.y) < 220) {
             o.morale = Math.max(0, o.morale - 35 * this.op.directive.moraleMult);
-            o.supply = Math.max(0, o.supply - 30);
-            o.hp -= 38;
+            o.supply = Math.max(0, o.supply - 40);
+            o.hp -= 35;
           }
         }
         if (fromPlayer) {
           this.hitstop = 0.042;
           this.screenShake = Math.max(this.screenShake, 12);
-          this.cb.onSfx('explosion', 1.6);
+          this.cb.onSfx('explosion', 1.5);
           this.cb.onRumble(0.7, 200);
         }
-        if (!isAlly) this.cb.onEvent('🔥 敵補給トラック爆破！弾薬誘爆＆敵前線の補給が遅延！', 'ally');
-        else this.cb.onEvent('⚠ 味方補給トラックが撃破された！前線の弾薬不足に警戒！', 'enemy');
-      }
-
-      // === EMERGENT EVENT 2: COMMAND TANK DESTROYED -> MORALE CASCADE ===
-      if (u.type === 'cmd') {
+        this.cb.onEvent(`🔥 ${killerLabel} が補給機 ${u.callsign} を撃破！弾薬誘爆＆補給網が途絶！`, isAlly ? 'enemy' : 'ally', 2);
+      } else if (u.role === 'COMMAND') {
+        // === EMERGENT EVENT 2: COMMAND MUSE LOST -> SQUAD-WIDE MORALE CASCADE ===
         if (!isAlly && fromPlayer) this.stats.cmdKills++;
-        const near = this.grid.query(u.x, u.y, 285, this.queryBuf);
         let panicked = 0;
-        for (const ally of near) {
-          if (ally.faction === u.faction && !ally.dead && ally.alt === 0) {
-            ally.morale = Math.max(0, ally.morale - 48 * this.op.directive.moraleMult);
+        for (const ally of this.units) {
+          if (ally.faction === u.faction && !ally.dead) {
+            ally.morale = Math.max(0, ally.morale - 55 * this.op.directive.moraleMult);
             panicked++;
           }
         }
@@ -1241,97 +1355,56 @@ export class GameSim {
           this.cb.onRumble(0.9, 260);
         }
         this.screenShake = Math.max(this.screenShake, 13);
-        if (!isAlly) this.cb.onEvent(`⚡ 敵指揮戦車を撃破！無線断線で敵 ${panicked} 部隊が潰走！今だ前線を押し上げろ！`, 'ally');
-        else this.cb.onEvent(`⚠ 味方指揮戦車が喪失（${panicked}部隊が動揺）→ 近づいて【鉄の楔オーラ】で立て直せ！`, 'enemy');
+        if (!isAlly) this.cb.onEvent(`⚡ ${killerLabel} が敵指揮官 ${u.callsign} を撃破！敵 ${panicked} 機が一斉動揺・潰走！`, 'ally', 3);
+        else this.cb.onEvent(`⚠ 指揮官 ${u.callsign} が撃破された！（味方 ${panicked} 機が動揺）→ 近づいて立て直せ！`, 'enemy', 3);
+      } else {
+        this.cb.onEvent(`💥 ${killerLabel} が ${u.callsign} [${u.roleLabel}] を撃破！`, isAlly ? 'enemy' : 'ally', 1);
       }
     }
   }
 
   _updateSectorsAndWaves(dt) {
-    for (const s of this.op.sectors) {
-      const near = this.grid.query(s.x, s.y, s.radius, this.queryBuf);
-      let aCnt = 0, eCnt = 0;
-      for (const u of near) {
-        if (u.alt > 0 || u.state === 'ROUT' || u.type === 'supply') continue;
-        if (u.faction === 'ally') aCnt++;
-        else eCnt++;
+    // Process Muse Respawn Queue (keeps 5v5 roster alive after 11s penalty window)
+    for (let i = this.respawnQueue.length - 1; i >= 0; i--) {
+      const rq = this.respawnQueue[i];
+      rq.timer -= dt;
+      if (rq.timer <= 0) {
+        const hq = rq.faction === 'ally' ? this.op.allyHQ : this.op.enemyHQ;
+        this.spawnMuse(rq.role, rq.faction, hq.x + (Math.random() - 0.5) * 180, hq.y + (rq.faction === 'ally' ? -90 : 90), rq.name);
+        this.respawnQueue.splice(i, 1);
       }
-      if (this.player.alive && Math.hypot(this.player.x - s.x, this.player.y - s.y) < s.radius) aCnt += 6;
+    }
 
-      const diff = aCnt - eCnt;
-      if (diff !== 0) {
-        s.progress = Math.max(-100, Math.min(100, s.progress + Math.sign(diff) * Math.min(18, Math.abs(diff) * 2.2) * dt));
-        const prev = s.owner;
-        if (s.progress >= 100) s.owner = 'ally';
-        else if (s.progress <= -100) s.owner = 'enemy';
-        if (prev !== s.owner && s.owner !== 'neutral') {
-          if (s.owner === 'ally') {
-            this.grantXp(45);
-            this.cb.onEvent(`拠点 ${s.id} を制圧！味方の増援前線が前進！`, 'ally');
-          } else {
-            this.cb.onEvent(`拠点 ${s.id} が敵に奪取された！`, 'enemy');
+    // Conquest sectors (no passive ticket drain in CTF mode so Flag Captures decide the match!)
+    if (this.op.gameMode !== 'CTF') {
+      for (const s of this.op.sectors) {
+        let aCnt = 0, eCnt = 0;
+        for (const u of this.units) {
+          if (u.dead || u.state === 'ROUT') continue;
+          if (Math.hypot(u.x - s.x, u.y - s.y) < s.radius) {
+            if (u.faction === 'ally') aCnt++;
+            else eCnt++;
           }
         }
-      }
-      if (s.owner === 'ally') this.enemyTickets = Math.max(0, this.enemyTickets - 0.35 * dt);
-      if (s.owner === 'enemy') this.allyTickets = Math.max(0, this.allyTickets - 0.35 * dt);
-    }
+        if (this.player.alive && Math.hypot(this.player.x - s.x, this.player.y - s.y) < s.radius) aCnt += 2;
 
-    this.waveTimer -= dt;
-    if (this.waveTimer <= 0) {
-      this.waveTimer = 3.5;
-      let aCount = 0, eCount = 0, aCmd = 0, eCmd = 0, aSup = 0, eSup = 0;
-      for (const u of this.units) {
-        if (u.faction === 'ally') {
-          aCount++;
-          if (u.type === 'cmd') aCmd++;
-          if (u.type === 'supply') aSup++;
-        } else {
-          eCount++;
-          if (u.type === 'cmd') eCmd++;
-          if (u.type === 'supply') eSup++;
+        const diff = aCnt - eCnt;
+        if (diff !== 0) {
+          s.progress = Math.max(-100, Math.min(100, s.progress + Math.sign(diff) * Math.min(20, Math.abs(diff) * 6.5) * dt));
+          const prev = s.owner;
+          if (s.progress >= 100) s.owner = 'ally';
+          else if (s.progress <= -100) s.owner = 'enemy';
+          if (prev !== s.owner && s.owner !== 'neutral') {
+            if (s.owner === 'ally') {
+              this.grantXp(45);
+              this.cb.onEvent(`拠点 ${s.id} を制圧！`, 'ally', 2);
+            } else {
+              this.cb.onEvent(`拠点 ${s.id} が敵に奪取された！`, 'enemy', 2);
+            }
+          }
         }
-      }
-
-      if (aCount < 118) {
-        const spawnPts = [{ x: this.op.allyHQ.x, y: this.op.allyHQ.y - 80 }];
-        for (const s of this.op.sectors) if (s.owner === 'ally') spawnPts.push({ x: s.x, y: s.y + 60 });
-        const pt = spawnPts[Math.floor(Math.random() * spawnPts.length)];
-        for (let i = 0; i < 12; i++) this.spawnUnit('inf', 'ally', pt.x + (Math.random() - 0.5) * 180, pt.y + (Math.random() - 0.5) * 90);
-        for (let i = 0; i < 3; i++) this.spawnUnit('tank', 'ally', pt.x + (Math.random() - 0.5) * 200, pt.y);
-        if (aCmd < 5) this.spawnUnit('cmd', 'ally', this.op.allyHQ.x + (Math.random() - 0.5) * 260, this.op.allyHQ.y - 120);
-        if (aSup < 4 + (this.meta.doctrines.logistics || 0)) {
-          const rx = this.op.vRoads[Math.floor(Math.random() * this.op.vRoads.length)];
-          this.spawnUnit('supply', 'ally', rx, this.op.allyHQ.y - 40);
-        }
-      }
-
-      const enemyCap = Math.min(140, 118 + (this.threat.lv - 1) * 5);
-      if (eCount < enemyCap) {
-        const spawnPts = [{ x: this.op.enemyHQ.x, y: this.op.enemyHQ.y + 80 }];
-        for (const s of this.op.sectors) if (s.owner === 'enemy') spawnPts.push({ x: s.x, y: s.y - 60 });
-        const pt = spawnPts[Math.floor(Math.random() * spawnPts.length)];
-        for (let i = 0; i < 12; i++) this.spawnUnit('inf', 'enemy', pt.x + (Math.random() - 0.5) * 180, pt.y + (Math.random() - 0.5) * 90);
-        for (let i = 0; i < 3; i++) this.spawnUnit('tank', 'enemy', pt.x + (Math.random() - 0.5) * 200, pt.y);
-        if (eCmd < 5) this.spawnUnit('cmd', 'enemy', this.op.enemyHQ.x + (Math.random() - 0.5) * 260, this.op.enemyHQ.y + 120);
-        if (eSup < 4) {
-          const rx = this.op.vRoads[Math.floor(Math.random() * this.op.vRoads.length)];
-          this.spawnUnit('supply', 'enemy', rx, this.op.enemyHQ.y + 40);
-        }
-      }
-    }
-
-    this.airTimer -= dt;
-    if (this.airTimer <= 0) {
-      this.airTimer = 11.0 * this.op.weather.airIntervalMult;
-      let aAir = 0, eAir = 0;
-      for (const u of this.units) if (u.alt > 0) { if (u.faction === 'ally') aAir++; else eAir++; }
-      if (aAir < 6) {
-        this.spawnUnit(Math.random() < 0.65 ? 'heli' : 'jet', 'ally', 300 + Math.random() * (WORLD_SIZE - 600), WORLD_SIZE - 100);
-      }
-      const maxEAir = Math.round(6 * this.op.directive.airMult);
-      if (eAir < maxEAir) {
-        this.spawnUnit(Math.random() < 0.65 ? 'heli' : 'jet', 'enemy', 300 + Math.random() * (WORLD_SIZE - 600), 100);
+        if (s.owner === 'ally') this.enemyTickets = Math.max(0, this.enemyTickets - 0.85 * dt);
+        if (s.owner === 'enemy') this.allyTickets = Math.max(0, this.allyTickets - 0.85 * dt);
       }
     }
   }

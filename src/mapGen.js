@@ -141,62 +141,69 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
 
   const styles = isDesert
     ? [
-        { key: 'bldg_desert_house', hp: 170, radius: 34, scale: 2.35 },
-        { key: 'bldg_desert_tower', hp: 230, radius: 30, scale: 2.35 },
-        { key: 'bldg_depot', hp: 185, radius: 36, scale: 2.25 },
+        { key: 'bldg_desert_house', hp: 210, radius: 44, scale: 2.85, roofAlt: 0, hasRooftop: false },
+        { key: 'bldg_desert_tower', hp: 310, radius: 48, scale: 3.35, roofAlt: 42, hasRooftop: true },
+        { key: 'bldg_depot', hp: 240, radius: 46, scale: 2.8, roofAlt: 0, hasRooftop: false },
       ]
     : [
-        { key: 'bldg_apt', hp: 220, radius: 34, scale: 2.35 },
-        { key: 'bldg_office', hp: 280, radius: 32, scale: 2.35 },
-        { key: 'bldg_depot', hp: 170, radius: 38, scale: 2.25 },
+        { key: 'bldg_office', hp: 380, radius: 62, scale: 3.85, roofAlt: 52, hasRooftop: true },
+        { key: 'bldg_apt', hp: 320, radius: 56, scale: 3.45, roofAlt: 42, hasRooftop: true },
+        { key: 'bldg_depot', hp: 230, radius: 48, scale: 2.85, roofAlt: 0, hasRooftop: false },
       ];
 
-  const isBlocked = (x, y, pad = 95) => {
-    if (x < 200 || x > WORLD_SIZE - 200 || y < 220 || y > WORLD_SIZE - 220) return true;
-    if (Math.hypot(x - allyHQ.x, y - allyHQ.y) < 270) return true;
-    if (Math.hypot(x - enemyHQ.x, y - enemyHQ.y) < 270) return true;
+  const isBlocked = (x, y, pad = 115) => {
+    if (x < 210 || x > WORLD_SIZE - 210 || y < 250 || y > WORLD_SIZE - 250) return true;
+    if (Math.hypot(x - allyHQ.x, y - allyHQ.y) < 300) return true;
+    if (Math.hypot(x - enemyHQ.x, y - enemyHQ.y) < 300) return true;
     for (const s of sectors) {
-      if (Math.hypot(x - s.x, y - s.y) < s.radius + 45) return true;
+      if (Math.hypot(x - s.x, y - s.y) < s.radius + 55) return true;
     }
-    for (const rx of vRoads) if (Math.abs(x - rx) < 82) return true;
-    for (const ry of hRoads) if (Math.abs(y - ry) < 82) return true;
+    for (const rx of vRoads) if (Math.abs(x - rx) < 102) return true;
+    for (const ry of hRoads) if (Math.abs(y - ry) < 102) return true;
     for (const b of buildings) {
       if (Math.hypot(x - b.x, y - b.y) < b.radius + pad) return true;
     }
     return false;
   };
 
-  const step = isDesert ? 185 : 155;
-  const skipProb = isDesert ? 0.44 : 0.24;
-  for (let gy = 340; gy <= WORLD_SIZE - 340; gy += step) {
-    for (let gx = 240; gx <= WORLD_SIZE - 240; gx += step) {
+  // Place large city-block buildings along intersections so corners create true CQB encounters & LOS breaks
+  const step = isDesert ? 235 : 210;
+  const skipProb = isDesert ? 0.38 : 0.16;
+  for (let gy = 360; gy <= WORLD_SIZE - 360; gy += step) {
+    for (let gx = 260; gx <= WORLD_SIZE - 260; gx += step) {
       if (rng() < skipProb) continue;
-      const x = gx + (rng() - 0.5) * 52;
-      const y = gy + (rng() - 0.5) * 52;
-      if (isBlocked(x, y, 54)) continue;
+      const x = gx + (rng() - 0.5) * 44;
+      const y = gy + (rng() - 0.5) * 44;
+      if (isBlocked(x, y, 68)) continue;
       const st = styles[Math.floor(rng() * styles.length)];
       const maxHp = Math.round(st.hp * directive.bldgHpMult);
+      const angle = (Math.floor(rng() * 4) * Math.PI) / 2;
+      const rampAngle = angle + Math.PI / 2;
       buildings.push({
         id: buildings.length,
         x, y, key: st.key, radius: st.radius, scale: st.scale,
-        angle: (Math.floor(rng() * 4) * Math.PI) / 2,
+        angle,
         hp: maxHp, maxHp, destroyed: false,
+        hasRooftop: st.hasRooftop,
+        roofAlt: st.roofAlt,
+        rampX: x + Math.cos(rampAngle) * (st.radius + 26),
+        rampY: y + Math.sin(rampAngle) * (st.radius + 26),
       });
     }
   }
 
   // Place tactical obstacles (concrete roadblock barricades + solid rock cover)
   const addObs = (x, y, key, angle, destructible) => {
-    if (Math.hypot(x - allyHQ.x, y - allyHQ.y) < 155 || Math.hypot(x - enemyHQ.x, y - enemyHQ.y) < 155) return;
-    for (const b of buildings) if (Math.hypot(x - b.x, y - b.y) < b.radius + 36) return;
-    for (const o of obstacles) if (Math.hypot(x - o.x, y - o.y) < 62) return;
+    if (Math.hypot(x - allyHQ.x, y - allyHQ.y) < 165 || Math.hypot(x - enemyHQ.x, y - enemyHQ.y) < 165) return;
+    for (const b of buildings) if (Math.hypot(x - b.x, y - b.y) < b.radius + 42) return;
+    for (const o of obstacles) if (Math.hypot(x - o.x, y - o.y) < 68) return;
     obstacles.push({
       id: obstacles.length,
       x, y, key, angle,
-      radius: key === 'obs_barricade' ? 24 : 22,
-      scale: key === 'obs_barricade' ? 2.1 : 2.25,
-      hp: destructible ? 130 : 999999,
-      maxHp: destructible ? 130 : 999999,
+      radius: key === 'obs_barricade' ? 25 : 23,
+      scale: key === 'obs_barricade' ? 2.15 : 2.3,
+      hp: destructible ? 140 : 999999,
+      maxHp: destructible ? 140 : 999999,
       destructible,
       destroyed: false,
     });
@@ -204,24 +211,24 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
 
   // Roadblock barricades (offset to one lane so tanks must weave or blast through!)
   for (const rx of vRoads) {
-    for (const yPos of [580, 960, 1640, 2020]) {
-      const side = rng() < 0.5 ? -26 : 26;
-      addObs(rx + side, yPos + (rng() - 0.5) * 60, 'obs_barricade', 0, true);
+    for (const yPos of [620, 1000, 1600, 1980]) {
+      const side = rng() < 0.5 ? -28 : 28;
+      addObs(rx + side, yPos + (rng() - 0.5) * 50, 'obs_barricade', 0, true);
     }
   }
   // Defensive barricades guarding Flag / HQ approaches
-  for (const baseY of [420, WORLD_SIZE - 420]) {
-    addObs(WORLD_SIZE * 0.5 - 125, baseY, 'obs_barricade', 0.25, true);
-    addObs(WORLD_SIZE * 0.5 + 125, baseY, 'obs_barricade', -0.25, true);
+  for (const baseY of [430, WORLD_SIZE - 430]) {
+    addObs(WORLD_SIZE * 0.5 - 130, baseY, 'obs_barricade', 0.25, true);
+    addObs(WORLD_SIZE * 0.5 + 130, baseY, 'obs_barricade', -0.25, true);
   }
   // Rock boulders (indestructible hull-down cover across desert dunes & urban plazas)
-  const rockCount = isDesert ? 26 : 14;
+  const rockCount = isDesert ? 22 : 10;
   for (let i = 0; i < rockCount; i++) {
-    const x = 220 + rng() * (WORLD_SIZE - 440);
-    const y = 360 + rng() * (WORLD_SIZE - 720);
+    const x = 230 + rng() * (WORLD_SIZE - 460);
+    const y = 380 + rng() * (WORLD_SIZE - 760);
     let nearRoad = false;
-    for (const rx of vRoads) if (Math.abs(x - rx) < 64) nearRoad = true;
-    for (const ry of hRoads) if (Math.abs(y - ry) < 64) nearRoad = true;
+    for (const rx of vRoads) if (Math.abs(x - rx) < 76) nearRoad = true;
+    for (const ry of hRoads) if (Math.abs(y - ry) < 76) nearRoad = true;
     if (nearRoad) continue;
     addObs(x, y, 'obs_rock', rng() * Math.PI * 2, false);
   }
@@ -341,12 +348,30 @@ export function generateOperation(seed = Math.floor(Math.random() * 90000) + 100
       ctx.arc(gx, gy, gr, 0, Math.PI * 2);
       ctx.fill();
       if (isRubble) {
-        rubbleZones.push({ x: wx, y: wy, radius: radius * 1.15 });
-        ctx.fillStyle = isDesert ? 'rgba(186, 152, 108, 0.78)' : 'rgba(130, 122, 112, 0.74)';
-        for (let i = 0; i < 9; i++) {
-          const a = (i / 9) * Math.PI * 2 + (wx % 1);
-          const d = gr * (0.3 + ((i * 37) % 10) / 16);
-          ctx.fillRect(gx + Math.cos(a) * d - 3, gy + Math.sin(a) * d - 3, 6, 6);
+        rubbleZones.push({ x: wx, y: wy, radius: radius * 1.45 });
+        // Spawn physical rubble blockers spilling toward nearest street to force detours!
+        for (let k = 0; k < 2; k++) {
+          const ang = (k === 0 ? 0 : Math.PI) + (wx % 3.14);
+          obstacles.push({
+            id: obstacles.length,
+            x: wx + Math.cos(ang) * (radius * 0.65),
+            y: wy + Math.sin(ang) * (radius * 0.65),
+            key: 'obs_rock',
+            angle: ang,
+            radius: 26,
+            scale: 2.35,
+            hp: 160,
+            maxHp: 160,
+            destructible: true,
+            destroyed: false,
+            isRubblePile: true,
+          });
+        }
+        ctx.fillStyle = isDesert ? 'rgba(186, 152, 108, 0.85)' : 'rgba(130, 122, 112, 0.85)';
+        for (let i = 0; i < 12; i++) {
+          const a = (i / 12) * Math.PI * 2 + (wx % 1);
+          const d = gr * (0.28 + ((i * 37) % 10) / 14);
+          ctx.fillRect(gx + Math.cos(a) * d - 4, gy + Math.sin(a) * d - 4, 8, 8);
         }
       }
       ctx.restore();

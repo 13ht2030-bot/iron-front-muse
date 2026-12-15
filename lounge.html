@@ -13,10 +13,14 @@
       background: #0d131c; color: #e2e8f0;
     }
     .layout {
-      display: grid; grid-template-columns: 56% 44%; width: 100vw; height: 100vh;
+      display: grid; grid-template-columns: 56% 44%; width: 100vw; height: 100dvh;
     }
     @media (max-width: 900px) {
-      .layout { grid-template-columns: 1fr; grid-template-rows: 46vh 54vh; }
+      html, body { height: auto; min-height: 100dvh; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+      .layout { grid-template-columns: 1fr; grid-template-rows: auto auto; height: auto; min-height: 100dvh; }
+      .arena-pane { height: 54dvh; min-height: 310px; border-right: none; border-bottom: 2px solid #263447; }
+      .bbs-pane { height: auto; min-height: 56dvh; overflow: visible; }
+      .bbs-posts { max-height: 55dvh; }
     }
 
     /* Left: Live 3D TPS Spectator */
@@ -164,8 +168,12 @@
         </div>
         <div class="topbar-actions">
           <span id="dbBadge" class="tbtn" style="cursor:default;font-size:10px;">💾 DB: ...</span>
-          <a href="/" class="tbtn">🎮 ソロ出撃へ</a>
+          <a href="/" class="tbtn gold">🎮 自機で参戦する</a>
         </div>
+      </div>
+      <div style="background:#0c1522;border-bottom:1px solid #1e2d40;padding:4px 10px;font-size:11px;color:#94a3b8;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span>👁 <b>観戦モード</b>：下のMuse名ボタンを押すとカメラ視点を切替できます（★うちの子を自動追尾）</span>
+        <span id="specFlagStatus" style="color:#fef08a;font-weight:800;"></span>
       </div>
 
       <div class="canvas-wrap">

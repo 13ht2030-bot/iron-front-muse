@@ -425,27 +425,40 @@ function renderSpectator() {
       const u = item.obj;
       const sc = Math.max(0.22, u.scale * p.persp * spriteFactor);
       stackEngine.drawStackCached(ctx, `${u.type}_${u.faction}`, p.sx, p.sy, u.angle + rot - Math.PI / 2, sc);
+      if (u.callsign && p.forward < 950) {
+        const ny = p.sy - 26 * sc - 12;
+        ctx.font = 'bold 10px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = u.faction === 'ally' ? '#bae6fd' : '#fecaca';
+        ctx.fillText(`${u.roleIcon || ''}${u.callsign}`, p.sx, ny);
+      }
     }
   }
 
-  // 3D Waving CTF Flag Poles (REAL-TIME SERVER-SYNCED!)
+  // Non-obstructive 3D Waving CTF Flag Poles (REAL-TIME SERVER-SYNCED!)
   if (op.gameMode === 'CTF') {
     const srcFlags = syncedFlags || sim.flags;
+    const specFlagEl = document.getElementById('specFlagStatus');
+    if (specFlagEl && srcFlags) {
+      const fmt = (f) => !f ? '自陣' : f.state === 'HOME' ? '自陣' : f.state === 'DROPPED' ? '落下中' : '奪取中!';
+      specFlagEl.textContent = `🔵旗:${fmt(srcFlags.ally)} | 🔴旗:${fmt(srcFlags.enemy)}`;
+    }
     for (const side of ['ally', 'enemy']) {
       const f = srcFlags[side];
       if (!f) continue;
-      const baseZ = f.state === 'CARRIED' ? 32 : 0;
+      const baseZ = f.state === 'CARRIED' ? 24 : 0;
+      const poleH = f.state === 'CARRIED' ? 32 : 58;
       const pBot = project3D(f.x, f.y, baseZ, tp);
-      const pTop = project3D(f.x, f.y, baseZ + 88, tp);
-      if (!pBot || !pTop) continue;
+      const pTop = project3D(f.x, f.y, baseZ + poleH, tp);
+      if (!pBot || !pTop || pBot.forward < 85) continue;
       ctx.strokeStyle = '#f8fafc';
-      ctx.lineWidth = Math.max(2, 3.5 * pBot.persp * 0.45);
+      ctx.lineWidth = Math.max(1.8, 3.0 * pBot.persp * 0.42);
       ctx.beginPath();
       ctx.moveTo(pBot.sx, pBot.sy); ctx.lineTo(pTop.sx, pTop.sy);
       ctx.stroke();
-      const fw = Math.max(14, 32 * pTop.persp * 0.55);
-      const fh = Math.max(9, 19 * pTop.persp * 0.55);
-      const wave = Math.sin(sim.time * 9 + (side === 'ally' ? 0 : 2)) * 4;
+      const fw = Math.max(14, 28 * pTop.persp * 0.52);
+      const fh = Math.max(9, 17 * pTop.persp * 0.52);
+      const wave = Math.sin(sim.time * 9 + (side === 'ally' ? 0 : 2)) * 3;
       ctx.fillStyle = side === 'ally' ? '#0ea5e9' : '#ef4444';
       ctx.beginPath();
       ctx.moveTo(pTop.sx, pTop.sy);

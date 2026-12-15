@@ -17,14 +17,14 @@
       --text: #e2e8f0;
       --muted: #94a3b8;
     }
-    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; touch-action: none; }
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
     html, body {
       margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
       background: var(--bg); color: var(--text);
       font-family: 'Segoe UI', 'Hiragino Kaku Gothic ProN', 'Meiryo', system-ui, sans-serif;
     }
     #gameCanvas {
-      display: block; width: 100vw; height: 100vh;
+      display: block; width: 100vw; height: 100vh; touch-action: none;
       image-rendering: pixelated; image-rendering: crisp-edges;
       cursor: crosshair;
     }
@@ -53,6 +53,20 @@
     .sector-pill.enemy { background: rgba(239,68,68,0.75); border-color: #fca5a5; }
     #timerBox { color: var(--gold); font-variant-numeric: tabular-nums; min-width: 44px; text-align: center; }
 
+    /* Persistent CTF Flag HUD Bar (cleanly below top HUD) */
+    #flagHudBar {
+      position: absolute; top: 46px; left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+      background: rgba(12, 19, 30, 0.9); border: 1px solid rgba(250, 204, 21, 0.45);
+      padding: 4px 12px; border-radius: 8px; font-size: 11px; font-weight: 800;
+      white-space: nowrap; max-width: 94vw; overflow: hidden;
+    }
+    #flagHudBar.hidden { display: none; }
+    .flag-pill { padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 800; }
+    .flag-pill.blue { background: rgba(14,165,233,0.22); border: 1px solid #38bdf8; color: #bae6fd; }
+    .flag-pill.red { background: rgba(239,68,68,0.22); border: 1px solid #f87171; color: #fecaca; }
+    .flag-guide { color: #fef08a; font-weight: 900; }
+
     .hud-stats {
       position: absolute; top: 8px; left: 8px;
       background: var(--panel); border: 1px solid var(--border);
@@ -67,6 +81,7 @@
     .mini-btn {
       cursor: pointer; background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.2);
       color: var(--text); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 5px;
+      text-decoration: none;
     }
     .mini-btn.on { background: rgba(56,189,248,0.26); border-color: var(--ally); color: #e0f2fe; }
     .mini-btn.pad { background: rgba(74,222,128,0.22); border-color: var(--green); color: #bbf7d0; }
@@ -100,20 +115,22 @@
     }
     .mod-chip.syn { background: rgba(250, 204, 21, 0.22); border-color: rgba(250, 204, 21, 0.7); color: #fef08a; }
 
+    /* Single prioritized alert slot cleanly below Flag HUD (never overlaps top HUD!) */
     #eventFeed {
-      position: absolute; top: 56px; left: 50%; transform: translateX(-50%);
-      display: flex; flex-direction: column; align-items: center; gap: 4px;
-      pointer-events: none; width: min(520px, 82vw);
+      position: absolute; top: 82px; left: 50%; transform: translateX(-50%);
+      display: flex; flex-direction: column; align-items: center;
+      pointer-events: none; width: min(540px, 86vw);
     }
     .event-banner {
       background: rgba(15, 23, 42, 0.92); border-left: 4px solid var(--gold);
       padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 800;
       box-shadow: 0 4px 16px rgba(0,0,0,0.45); letter-spacing: 0.03em;
-      animation: fadeSlide 0.25s ease-out;
+      animation: fadeSlide 0.2s ease-out; text-align: center;
     }
     .event-banner.ally { border-left-color: var(--ally); color: #e0f2fe; }
     .event-banner.enemy { border-left-color: var(--enemy); color: #fee2e2; }
-    @keyframes fadeSlide { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
+    .event-banner.crit { border-left-width: 5px; box-shadow: 0 0 18px rgba(250,204,21,0.35); }
+    @keyframes fadeSlide { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
 
     .controls-hint {
       position: absolute; bottom: 5px; left: 50%; transform: translateX(-50%);
@@ -122,19 +139,20 @@
       padding: 3px 10px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.08);
     }
 
-    /* Modals */
+    /* Modals — scrollable on both PC and Mobile! */
     .modal-backdrop {
       position: fixed; inset: 0; z-index: 30;
-      background: rgba(6, 10, 16, 0.8); backdrop-filter: blur(5px);
-      display: flex; align-items: center; justify-content: center; padding: 12px;
+      background: rgba(6, 10, 16, 0.84); backdrop-filter: blur(5px);
+      display: flex; align-items: flex-start; justify-content: center; padding: 14px 12px;
+      overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y;
     }
     .modal-backdrop.hidden { display: none; }
     .modal-card {
-      width: min(720px, 96vw); max-height: 92vh; overflow-y: auto;
+      width: min(740px, 96vw); margin: auto 0;
       background: linear-gradient(180deg, #131d2b 0%, #0d141e 100%);
       border: 1px solid rgba(125, 211, 252, 0.35); border-radius: 14px;
-      padding: 18px 22px; box-shadow: 0 20px 60px rgba(0,0,0,0.65);
-      pointer-events: auto;
+      padding: 18px 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.65);
+      pointer-events: auto; touch-action: pan-y;
     }
     .modal-title {
       margin: 0 0 4px; font-size: 20px; font-weight: 900; letter-spacing: 0.05em;
@@ -214,12 +232,12 @@
     }
 
     /* Mobile Touch Controls */
-    #touchControls { display: none; position: fixed; inset: 0; pointer-events: none; z-index: 15; }
+    #touchControls { display: none; position: fixed; inset: 0; pointer-events: none; z-index: 15; touch-action: none; }
     #touchControls.active { display: block; }
     .stick-zone {
       position: absolute; bottom: 26px; width: 126px; height: 126px; border-radius: 50%;
       background: rgba(15,23,42,0.42); border: 2px solid rgba(148,163,184,0.38);
-      pointer-events: auto; backdrop-filter: blur(2px);
+      pointer-events: auto; backdrop-filter: blur(2px); touch-action: none;
     }
     .stick-label {
       position: absolute; top: -18px; left: 50%; transform: translateX(-50%);
@@ -234,14 +252,20 @@
       background: rgba(56, 189, 248, 0.7); border: 2px solid #e0f2fe;
     }
     #boostTouchBtn {
-      position: absolute; right: 158px; bottom: 32px; width: 64px; height: 64px; border-radius: 50%;
+      position: absolute; right: 158px; bottom: 32px; width: 62px; height: 62px; border-radius: 50%;
       background: rgba(250, 204, 21, 0.28); border: 2px solid var(--gold); color: #fef08a;
       font-weight: 900; font-size: 11px; pointer-events: auto;
       display: flex; align-items: center; justify-content: center;
     }
     #fireTouchBtn {
-      position: absolute; right: 158px; bottom: 108px; width: 64px; height: 64px; border-radius: 50%;
+      position: absolute; right: 158px; bottom: 102px; width: 62px; height: 62px; border-radius: 50%;
       background: rgba(239, 68, 68, 0.34); border: 2px solid var(--enemy); color: #fee2e2;
+      font-weight: 900; font-size: 11px; pointer-events: auto;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #roofTouchBtn {
+      position: absolute; left: 156px; bottom: 32px; width: 62px; height: 62px; border-radius: 50%;
+      background: rgba(56, 189, 248, 0.28); border: 2px solid var(--ally); color: #e0f2fe;
       font-weight: 900; font-size: 11px; pointer-events: auto;
       display: flex; align-items: center; justify-content: center;
     }
@@ -263,28 +287,37 @@
   <div id="hud">
     <div class="hud-top">
       <div class="ticket-box ally">
-        <span>ALLY</span>
+        <span>BLUE</span>
         <div class="bar-track"><div id="allyTicketBar" class="bar-fill" style="width:100%;background:var(--ally)"></div></div>
-        <span id="allyTicketNum">900</span>
+        <span id="allyTicketNum">600</span>
       </div>
-      <div class="sectors">
+      <div class="sectors" id="sectorsWrap">
         <div id="sec0" class="sector-pill">A</div>
         <div id="sec1" class="sector-pill">B</div>
         <div id="sec2" class="sector-pill">C</div>
       </div>
       <div id="timerBox">00:00</div>
       <div class="ticket-box enemy">
-        <span id="enemyTicketNum">900</span>
+        <span id="enemyTicketNum">600</span>
         <div class="bar-track"><div id="enemyTicketBar" class="bar-fill" style="width:100%;background:var(--enemy)"></div></div>
-        <span>ENEMY</span>
+        <span>RED</span>
       </div>
     </div>
 
+    <!-- Persistent CTF Flag Status & Directional Distance Guide -->
+    <div id="flagHudBar">
+      <span class="flag-pill blue" id="blueFlagStatus">🔵自陣旗: 自陣</span>
+      <span style="color:#facc15;font-weight:900;" id="flagScoreBox">🚩 0 - 0 (3先取)</span>
+      <span class="flag-pill red" id="redFlagStatus">🔴敵陣旗: 自陣</span>
+      <span class="flag-guide" id="flagGuideText">▶ 敵旗 --m</span>
+    </div>
+
     <div class="hud-stats">
-      <div>FPS: <b id="fpsNum">--</b> | UNITS: <b id="unitNum">0</b> (A:<span id="allyCount">0</span> / E:<span id="enemyCount">0</span>)</div>
-      <div>CMD: <span style="color:var(--ally)" id="allyCmdCount">0</span>v<span style="color:var(--enemy)" id="enemyCmdCount">0</span> | SUP: <span style="color:var(--green)" id="supCount">0</span> | ROUT: <b id="routCount">0</b></div>
-      <div class="sub" id="envStatus">URBAN | CLEAR | THREAT 1</div>
+      <div>FPS: <b id="fpsNum">--</b> | MUSE: <b id="unitNum">10</b> (青:<span id="allyCount">5</span> / 赤:<span id="enemyCount">5</span>)</div>
+      <div>指揮: <span style="color:var(--ally)" id="allyCmdCount">1</span>v<span style="color:var(--enemy)" id="enemyCmdCount">1</span> | 補給: <span style="color:var(--green)" id="supCount">2</span> | 潰走: <b id="routCount">0</b></div>
+      <div class="sub" id="envStatus">URBAN | CLEAR | CTF</div>
       <div class="hud-quick-btns">
+        <a href="/lounge.html" class="mini-btn pad">👁 観戦ラウンジ</a>
         <button id="touchToggleBtn" class="mini-btn">📱 TOUCH</button>
         <button id="muteToggleBtn" class="mini-btn on">🔊 SFX</button>
         <span id="padBadge" class="mini-btn" style="display:none">🎮 PAD</span>
@@ -310,13 +343,14 @@
     </div>
 
     <div class="controls-hint">
-      PC: WASD走行 / マウス照準＆射撃 / SPACEブースト | PAD: 左スティック走行 / 右スティック照準 / RT射撃 / LTブースト | スマホ: 画面タッチ操作
+      PC: WASD走行 / マウス照準＆射撃 / SPACEブースト / E ビル屋上展開＆降下 | PAD: 左移動 / 右照準 / RT射撃 / LTブースト / Y屋上
     </div>
   </div>
 
   <!-- Mobile Touch Controls -->
   <div id="touchControls">
     <div id="moveStick" class="stick-zone"><div class="stick-label">MOVE / STEER</div><div class="stick-knob"></div></div>
+    <div id="roofTouchBtn">▲屋上</div>
     <div id="fireTouchBtn">FIRE</div>
     <div id="boostTouchBtn">BOOST</div>
     <div id="aimStick" class="stick-zone"><div class="stick-label">AIM &amp; FIRE</div><div class="stick-knob" style="background:rgba(248,113,113,0.72)"></div></div>
@@ -327,31 +361,48 @@
     <div class="modal-card">
       <h1 class="modal-title">
         IRON FRONT: STACKED COMMAND
-        <span class="badge">STEP 2</span>
+        <span class="badge">5v5 MUSE SQUAD</span>
         <span class="badge gold" id="briefMedalsBadge">🏅 0 MEDALS</span>
       </h1>
-      <p class="modal-sub">220体以上が自律交戦するスプライトスタッキング疑似3D・TPS大規模戦。PC / スマホタッチ / ゲームパッド完全対応。</p>
+      <p class="modal-sub">
+        少数精鋭の<b>5対5 Muse戦術TPS</b>。指揮・補給・斥候・突撃・高所狙撃の連携と、大型ビル市街戦・フラッグ戦が勝敗を決めます。
+      </p>
+
+      <!-- Prominent Primary Actions: Play vs Spectate -->
+      <div class="selector-row" style="background:rgba(56,189,248,0.1);border-color:rgba(56,189,248,0.4);">
+        <div style="font-size:12px;line-height:1.45;">
+          <b>👁 観戦したい方へ：</b>「AI対戦を観戦する」を開くと、各Museの名前ボタンでカメラを切り替えてリアルタイム観戦＆2ch実況が見られます。
+        </div>
+        <div class="btn-row" style="margin:0;">
+          <a href="/lounge.html" class="btn btn-gold" style="text-decoration:none;padding:9px 15px;">👁 AI対戦を観戦する</a>
+          <button id="deployBtnTop" class="btn btn-primary" style="padding:9px 15px;">🎮 自機で参戦する</button>
+        </div>
+      </div>
 
       <div class="selector-row">
         <div>
           <div class="brief-label">ルール (MODE)</div>
           <div class="pill-group" id="modePills" style="margin-top:4px">
-            <button class="sel-pill active" data-mode="CONQUEST">⚔ 制圧戦</button>
-            <button class="sel-pill" data-mode="CTF">🚩 フラッグ戦 (CTF)</button>
+            <button class="sel-pill active" data-mode="CTF">🚩 フラッグ戦 (CTF)</button>
+            <button class="sel-pill" data-mode="CONQUEST">⚔ 制圧戦</button>
           </div>
         </div>
         <div>
           <div class="brief-label">戦場マップ (MAP)</div>
           <div class="pill-group" id="mapPills" style="margin-top:4px">
-            <button class="sel-pill" data-map="RANDOM">ランダム</button>
-            <button class="sel-pill" data-map="URBAN">市街戦</button>
+            <button class="sel-pill" data-map="URBAN">市街戦 (推奨)</button>
             <button class="sel-pill" data-map="DESERT">砂漠戦</button>
+            <button class="sel-pill" data-map="RANDOM">ランダム</button>
           </div>
         </div>
         <div>
           <div class="brief-label">脅威度 (THREAT)</div>
           <div class="pill-group" id="threatPills" style="margin-top:4px"></div>
         </div>
+      </div>
+
+      <div class="tip-list" id="modeRuleBox" style="margin-bottom:10px;border-color:rgba(250,204,21,0.45);background:rgba(250,204,21,0.08);">
+        <b>🚩 フラッグ戦 (CTF) ルール：</b>敵陣の赤い旗を奪って自陣HQへ持ち帰ると<b>1点＋チケット120回復＋味方士気大幅UP</b>！先に<b>3本奪取</b>（または相手チケット0）で勝利。旗運搬機を護衛・妨害するのが鍵です。
       </div>
 
       <div class="brief-grid">
@@ -373,12 +424,11 @@
       </div>
 
       <div class="tip-list">
-        <b>指揮網 × 士気連鎖：</b>黄色リングの<b>敵指揮戦車</b>を撃破すると無線断線で敵大軍が一斉潰走（ROUT）！<br/>
-        <b>補給線 × 破壊地形：</b>後方から走る<b>補給トラック</b>を撃破すると誘爆＆敵前線が弾切れ（LOW AMMO）に！建物を崩して瓦礫で敵補給路を塞ぐことも可能。
+        <b>役割連携 (5v5 Muse)：</b>★指揮（士気維持・喪失で全員潰走）／✚補給（修理＆弾薬・瓦礫で足止め）／⚡斥候（壁越し索敵＆旗運び）／🛡突撃（ビル破壊）／🎯高所（屋上狙撃）。<br/>
+        <b>市街戦＆高所システム：</b>大型ビルは射線を遮断。ビルの<b>▲屋上アクセス</b>付近で <b>Eキー（スマホは▲屋上）</b>を押すと屋上から射程+35%・火力+25%で狙撃可能！ビルを壊すと屋上の敵が転落＆瓦礫で道が塞がります。
       </div>
 
       <div class="btn-row">
-        <a href="/lounge.html" class="btn btn-secondary" style="text-decoration:none;border-color:#4ade80;color:#bbf7d0;">🤖 Muse 2ch AI対戦ラウンジ</a>
         <button id="openGarageBtn" class="btn btn-gold">ガレージ / 強化 (GARAGE)</button>
         <button id="rerollBtn" class="btn btn-secondary">戦場再生成 (REROLL)</button>
         <button id="deployBtn" class="btn btn-primary">出撃する (DEPLOY / PAD A)</button>
