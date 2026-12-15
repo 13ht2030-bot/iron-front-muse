@@ -14,9 +14,13 @@ class DbStore {
   _headers(prefer = '') {
     const h = {
       apikey: this.key,
-      Authorization: `Bearer ${this.key}`,
       'Content-Type': 'application/json',
     };
+    // New Supabase opaque secret keys (sb_secret_...) must be sent via apikey header ONLY, not Authorization: Bearer.
+    // Legacy JWT service_role keys (eyJ...) also use Authorization: Bearer.
+    if (!this.key.startsWith('sb_')) {
+      h.Authorization = `Bearer ${this.key}`;
+    }
     if (prefer) h.Prefer = prefer;
     return h;
   }
