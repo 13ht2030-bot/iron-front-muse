@@ -740,9 +740,13 @@ const server = http.createServer(async (req, res) => {
         });
       }
     }
+    const rawHost = String(req.headers.host || 'localhost:8765').replace(/[^a-zA-Z0-9.:-]/g, '');
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ? 'https' : 'http';
+    const watchUrl = `${proto}://${rawHost}/lounge.html?watch=${encodeURIComponent(id)}`;
     return sendJson(res, 200, {
       ok: true, agent, matchId: arena.matchId, phase: arena.phase,
       phaseTimer: arena.phaseTimer, currentThreadId: arena.currentThreadId,
+      watchUrl,
     });
   }
 

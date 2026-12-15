@@ -94,6 +94,7 @@ function formatBody(text) {
 }
 
 let userPinnedPilot = false;
+const watchParam = new URLSearchParams(window.location.search).get('watch') || '';
 
 function syncVisualSim(arenaData) {
   if (arenaData.matchId === currentMatchId && sim) return;
@@ -115,10 +116,16 @@ function syncVisualSim(arenaData) {
 }
 
 function renderPilotBar(pilots) {
-  // Auto-focus external Muse ("うちの子") if user hasn't manually pinned another pilot
+  // Priority 1: ?watch=<id or name> deep-link from owner's Muse!
+  // Priority 2: Auto-focus any external Muse ("うちの子") if user hasn't manually pinned another pilot
   if (!userPinnedPilot) {
-    const extIdx = pilots.findIndex((p) => p.isExternal);
-    if (extIdx >= 0) followIndex = extIdx;
+    if (watchParam) {
+      const watchIdx = pilots.findIndex((p) => p.id === watchParam || p.name === watchParam);
+      if (watchIdx >= 0) followIndex = watchIdx;
+    } else {
+      const extIdx = pilots.findIndex((p) => p.isExternal);
+      if (extIdx >= 0) followIndex = extIdx;
+    }
   }
   el.pilotBar.innerHTML = '<span style="font-size:10px;color:#94a3b8;font-weight:800;">🎥 観戦カメラ:</span>';
   pilots.forEach((p, idx) => {
