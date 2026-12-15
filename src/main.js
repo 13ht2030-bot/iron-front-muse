@@ -519,9 +519,9 @@ document.getElementById('deployBtn').addEventListener('click', () => {
 });
 document.getElementById('replayBtn').addEventListener('click', () => prepareBriefing());
 
-// === True Behind-the-Tank 3D Perspective TPS Camera & Mode-7 Ground Buffer ===
-const M7_W = 256;
-const M7_H = 112;
+// === True Behind-the-Tank 3D Perspective TPS Camera & Fast Mode-7 Ground Buffer ===
+const M7_W = 224;
+const M7_H = 96;
 const m7Canvas = document.createElement('canvas');
 m7Canvas.width = M7_W;
 m7Canvas.height = M7_H;
@@ -531,7 +531,7 @@ const m7Buf = new Uint32Array(m7Img.data.buffer);
 
 const TPS_CAM_DIST = 118;
 const TPS_CAM_HEIGHT = 64;
-const TPS_MAX_DIST = 1750;
+const TPS_MAX_DIST = 1650;
 
 function getTpsParams() {
   const W = canvas.width;
@@ -540,7 +540,6 @@ function getTpsParams() {
   const focal = H * 0.78;
   const cos = Math.cos(cam.angle);
   const sin = Math.sin(cam.angle);
-  // Camera sits behind player tank at (cam.x, cam.y) - TPS_CAM_DIST * forward
   const eyeX = cam.x - cos * TPS_CAM_DIST;
   const eyeY = cam.y - sin * TPS_CAM_DIST;
   return { W, H, horizonY, focal, cos, sin, eyeX, eyeY };
@@ -592,13 +591,11 @@ function drawSkyAndHorizon(tp, shakeY) {
     grad.addColorStop(0.65, '#4c6d8a');
     grad.addColorStop(1, '#7a9ab5');
   } else if (isDesert) {
-    // Blazing cobalt-blue desert sky!
     grad.addColorStop(0, '#0284c7');
     grad.addColorStop(0.5, '#38bdf8');
     grad.addColorStop(0.86, '#bae6fd');
     grad.addColorStop(1, '#fef3c7');
   } else {
-    // Vivid azure-blue sunny sky!
     grad.addColorStop(0, '#0369a1');
     grad.addColorStop(0.45, '#0ea5e9');
     grad.addColorStop(0.82, '#7dd3fc');
@@ -610,7 +607,6 @@ function drawSkyAndHorizon(tp, shakeY) {
   const wrapW = W * 2;
   const offset = (((-cam.angle / (Math.PI * 2)) * wrapW) % wrapW + wrapW) % wrapW;
 
-  // Radiant Sun + Drifting Fluffy Sunlit Clouds on CLEAR sky!
   if (wId === 'CLEAR') {
     const sunX = (offset * 0.85 + W * 0.72) % wrapW - W * 0.25;
     const sunY = hy * 0.34;
@@ -623,12 +619,11 @@ function drawSkyAndHorizon(tp, shakeY) {
     ctx.arc(sunX, sunY, 92, 0, Math.PI * 2);
     ctx.fill();
 
-    // Crisp pixel-art cumulus clouds
     const cloudDrift = (sim ? sim.time * 12 : 0);
     for (let rep = -1; rep <= 1; rep++) {
       const baseX = rep * wrapW + ((offset + cloudDrift) % wrapW) - wrapW * 0.5;
-      for (let i = 0; i < 10; i++) {
-        const cx = baseX + (i / 10) * wrapW + ((i * 53) % 70);
+      for (let i = 0; i < 8; i++) {
+        const cx = baseX + (i / 8) * wrapW + ((i * 53) % 70);
         const cy = hy * (0.24 + ((i * 29) % 45) / 100);
         const cw = 54 + ((i * 31) % 64);
         const ch = 14 + ((i * 17) % 14);
@@ -641,7 +636,6 @@ function drawSkyAndHorizon(tp, shakeY) {
     }
   }
 
-  // Distant scrolling parallax skyline / desert mesas
   ctx.fillStyle = wId === 'NIGHT'
     ? '#0d1a2c'
     : isDesert
@@ -653,8 +647,8 @@ function drawSkyAndHorizon(tp, shakeY) {
     if (isDesert) {
       ctx.beginPath();
       ctx.moveTo(baseX, hy + 3);
-      for (let i = 0; i <= 24; i++) {
-        const x = baseX + (i / 24) * wrapW;
+      for (let i = 0; i <= 20; i++) {
+        const x = baseX + (i / 20) * wrapW;
         const h = 10 + Math.abs(Math.sin(i * 1.3)) * 22 + (i % 5 === 0 ? 12 : 0);
         ctx.lineTo(x, hy - h);
       }
@@ -662,9 +656,9 @@ function drawSkyAndHorizon(tp, shakeY) {
       ctx.closePath();
       ctx.fill();
     } else {
-      for (let i = 0; i < 40; i++) {
-        const bx = baseX + (i / 40) * wrapW;
-        const bw = wrapW / 40 + 2;
+      for (let i = 0; i < 32; i++) {
+        const bx = baseX + (i / 32) * wrapW;
+        const bw = wrapW / 32 + 2;
         const bh = 12 + ((i * 37) % 34);
         ctx.fillRect(bx, hy - bh, bw, bh + 4);
       }
@@ -693,67 +687,43 @@ function renderMode7Ground(tp, shakeX, shakeY) {
   const halfM7W = M7_W * 0.5;
   const scaleXToScreen = W / M7_W;
 
+  // Ultra-fast pure integer lookup scanlines (fog applied via single GPU gradient below!)
   for (let row = 0; row < M7_H; row++) {
     const sy = horizonY + ((row + 0.5) / M7_H) * groundH;
-    const dyScr = sy - horizonY;
-    const forward = (TPS_CAM_HEIGHT * focal) / dyScr;
-
+    const forward = (TPS_CAM_HEIGHT * focal) / (sy - horizonY);
     const rowIdx = row * M7_W;
     if (forward > TPS_MAX_DIST * 1.15) {
       m7Buf.fill(oobCol, rowIdx, rowIdx + M7_W);
       continue;
     }
-
-    // Fog factor near horizon
-    const fogT = forward > 650 ? Math.min(0.88, (forward - 650) / 1150) : 0;
-    const invFog = 1 - fogT;
-
-    // Linear stepping across scanline (exact perspective affine on horizontal row!)
     const rightStep = scaleXToScreen * forward * invFocal;
     const right0 = -halfM7W * rightStep;
-
     let wx = (eyeX + forward * cos - right0 * sin) * gScale;
     let wy = (eyeY + forward * sin + right0 * cos) * gScale;
     const dwx = -rightStep * sin * gScale;
     const dwy = rightStep * cos * gScale;
 
-    if (fogT <= 0.01) {
-      for (let col = 0; col < M7_W; col++) {
-        const ix = wx | 0;
-        const iy = wy | 0;
-        if (ix >= 0 && ix < gw && iy >= 0 && iy < gw) {
-          m7Buf[rowIdx + col] = gPix[iy * gw + ix];
-        } else {
-          m7Buf[rowIdx + col] = oobCol;
-        }
-        wx += dwx;
-        wy += dwy;
-      }
-    } else {
-      const fR = fogR * fogT;
-      const fG = fogG * fogT;
-      const fB = fogB * fogT;
-      for (let col = 0; col < M7_W; col++) {
-        const ix = wx | 0;
-        const iy = wy | 0;
-        if (ix >= 0 && ix < gw && iy >= 0 && iy < gw) {
-          const c = gPix[iy * gw + ix];
-          const r = ((c & 255) * invFog + fR) | 0;
-          const g = (((c >> 8) & 255) * invFog + fG) | 0;
-          const b = (((c >> 16) & 255) * invFog + fB) | 0;
-          m7Buf[rowIdx + col] = (255 << 24) | (b << 16) | (g << 8) | r;
-        } else {
-          m7Buf[rowIdx + col] = oobCol;
-        }
-        wx += dwx;
-        wy += dwy;
-      }
+    for (let col = 0; col < M7_W; col++) {
+      const ix = wx | 0;
+      const iy = wy | 0;
+      m7Buf[rowIdx + col] = (ix >= 0 && ix < gw && iy >= 0 && iy < gw) ? gPix[iy * gw + ix] : oobCol;
+      wx += dwx;
+      wy += dwy;
     }
   }
 
   m7Ctx.putImageData(m7Img, 0, 0);
   ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(m7Canvas, Math.round(shakeX), Math.round(horizonY + shakeY), W, groundH + 4);
+  const gy = Math.round(horizonY + shakeY);
+  ctx.drawImage(m7Canvas, Math.round(shakeX), gy, W, groundH + 4);
+
+  // Single fast atmospheric horizon haze gradient
+  const hazeH = Math.round(groundH * 0.24);
+  const fGrad = ctx.createLinearGradient(0, gy, 0, gy + hazeH);
+  fGrad.addColorStop(0, `rgba(${fogR},${fogG},${fogB},0.85)`);
+  fGrad.addColorStop(1, `rgba(${fogR},${fogG},${fogB},0)`);
+  ctx.fillStyle = fGrad;
+  ctx.fillRect(0, gy, W, hazeH);
 }
 
 // === Main TPS Render ===
@@ -767,19 +737,15 @@ function render() {
   const shakeY = sim.screenShake > 0 ? (Math.random() - 0.5) * sim.screenShake : 0;
   const rot = -cam.angle - Math.PI / 2;
 
-  // 1. Sky + Distant Horizon Skyline
   drawSkyAndHorizon(tp, shakeY);
-
-  // 2. Mode-7 3D Perspective Ground Plane (with live craters & rubble!)
   renderMode7Ground(tp, shakeX, shakeY);
 
-  // 3. Projected Ground Tactical Overlays (Sectors, Command Radio Links, Supply Tethers)
+  // 3. Projected Ground Tactical Overlays (Sectors + Batched Radio/Supply Links!)
   for (const s of op.sectors) {
     const p = project3D(s.x, s.y, 0, tp);
     if (!p) continue;
     const rx = s.radius * p.persp;
     const ry = rx * 0.36;
-    ctx.save();
     ctx.beginPath();
     ctx.ellipse(p.sx + shakeX, p.sy + shakeY, rx, ry, 0, 0, Math.PI * 2);
     ctx.fillStyle = s.owner === 'ally' ? 'rgba(56,189,248,0.16)' : s.owner === 'enemy' ? 'rgba(248,113,113,0.16)' : 'rgba(250,204,21,0.12)';
@@ -787,7 +753,6 @@ function render() {
     ctx.lineWidth = Math.max(1.5, 3 * p.persp * 0.4);
     ctx.strokeStyle = s.owner === 'ally' ? '#38bdf8' : s.owner === 'enemy' ? '#f87171' : '#facc15';
     ctx.stroke();
-    // Vertical Sector Beacon Beam
     const topP = project3D(s.x, s.y, 130, tp);
     if (topP) {
       ctx.strokeStyle = s.owner === 'ally' ? 'rgba(56,189,248,0.35)' : s.owner === 'enemy' ? 'rgba(248,113,113,0.35)' : 'rgba(250,204,21,0.35)';
@@ -801,39 +766,40 @@ function render() {
       ctx.textAlign = 'center';
       ctx.fillText(`SECTOR ${s.id}`, topP.sx + shakeX, topP.sy + shakeY - 4);
     }
-    ctx.restore();
   }
 
-  // Command Radio Links in 3D perspective
-  ctx.lineWidth = 1.6;
-  for (let i = 0; i < sim.radioLinks.length; i++) {
-    const l = sim.radioLinks[i];
-    const p1 = project3D(l.x1, l.y1, 14, tp);
-    const p2 = project3D(l.x2, l.y2, 10, tp);
-    if (!p1 || !p2) continue;
-    ctx.strokeStyle = l.isPlayer
-      ? 'rgba(103, 232, 249, 0.38)'
-      : l.faction === 'ally'
-        ? 'rgba(56, 189, 248, 0.25)'
-        : 'rgba(250, 204, 21, 0.36)';
+  // Batched Command Radio Links (only 2 stroke calls total instead of 80!)
+  ctx.lineWidth = 1.5;
+  for (const faction of ['ally', 'enemy']) {
+    ctx.strokeStyle = faction === 'ally' ? 'rgba(56, 189, 248, 0.3)' : 'rgba(250, 204, 21, 0.34)';
     ctx.beginPath();
-    ctx.moveTo(p1.sx + shakeX, p1.sy + shakeY);
-    ctx.lineTo(p2.sx + shakeX, p2.sy + shakeY);
+    for (let i = 0; i < sim.radioLinks.length; i++) {
+      const l = sim.radioLinks[i];
+      if (l.faction !== faction) continue;
+      const p1 = project3D(l.x1, l.y1, 14, tp);
+      const p2 = project3D(l.x2, l.y2, 10, tp);
+      if (!p1 || !p2) continue;
+      ctx.moveTo(p1.sx + shakeX, p1.sy + shakeY);
+      ctx.lineTo(p2.sx + shakeX, p2.sy + shakeY);
+    }
     ctx.stroke();
   }
 
-  // Supply Line Tethers in 3D perspective
-  ctx.lineWidth = 2.4;
+  // Batched Supply Line Tethers (only 2 stroke calls total!)
+  ctx.lineWidth = 2.2;
   ctx.setLineDash([7, 5]);
-  for (let i = 0; i < sim.supplyLinks.length; i++) {
-    const l = sim.supplyLinks[i];
-    const p1 = project3D(l.x1, l.y1, 12, tp);
-    const p2 = project3D(l.x2, l.y2, 10, tp);
-    if (!p1 || !p2) continue;
-    ctx.strokeStyle = l.faction === 'ally' ? 'rgba(74, 222, 128, 0.75)' : 'rgba(251, 146, 60, 0.75)';
+  for (const faction of ['ally', 'enemy']) {
+    ctx.strokeStyle = faction === 'ally' ? 'rgba(74, 222, 128, 0.75)' : 'rgba(251, 146, 60, 0.75)';
     ctx.beginPath();
-    ctx.moveTo(p1.sx + shakeX, p1.sy + shakeY);
-    ctx.lineTo(p2.sx + shakeX, p2.sy + shakeY);
+    for (let i = 0; i < sim.supplyLinks.length; i++) {
+      const l = sim.supplyLinks[i];
+      if (l.faction !== faction) continue;
+      const p1 = project3D(l.x1, l.y1, 12, tp);
+      const p2 = project3D(l.x2, l.y2, 10, tp);
+      if (!p1 || !p2) continue;
+      ctx.moveTo(p1.sx + shakeX, p1.sy + shakeY);
+      ctx.lineTo(p2.sx + shakeX, p2.sy + shakeY);
+    }
     ctx.stroke();
   }
   ctx.setLineDash([]);
@@ -997,26 +963,15 @@ function render() {
     }
   }
 
-  // 6. 3D Perspective Bullets & Glowing Tracers
+  // 6. Fast 3D Perspective Bullets & Glowing Tracers (fillRect = 5x faster than arc/stroke!)
   for (let i = 0; i < sim.bullets.length; i++) {
     const b = sim.bullets[i];
     const bz = b.antiAir ? 48 : 11;
     const p = project3D(b.x, b.y, bz, tp);
     if (!p || p.sx < -40 || p.sx > W + 40) continue;
-    const tail = project3D(b.x - b.vx * 0.035, b.y - b.vy * 0.035, bz, tp);
-    if (tail) {
-      ctx.strokeStyle = b.color;
-      ctx.lineWidth = Math.max(1.2, b.size * p.persp * 0.55);
-      ctx.beginPath();
-      ctx.moveTo(tail.sx + shakeX, tail.sy + shakeY);
-      ctx.lineTo(p.sx + shakeX, p.sy + shakeY);
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = b.color;
-      ctx.beginPath();
-      ctx.arc(p.sx + shakeX, p.sy + shakeY, Math.max(1.5, b.size * p.persp * 0.5), 0, Math.PI * 2);
-      ctx.fill();
-    }
+    const sz = Math.max(2, b.size * p.persp * 0.72);
+    ctx.fillStyle = b.color;
+    ctx.fillRect(p.sx + shakeX - sz * 0.5, p.sy + shakeY - sz * 0.5, sz, sz);
   }
 
   // 7. 3D Perspective Explosions & Smoke Plumes

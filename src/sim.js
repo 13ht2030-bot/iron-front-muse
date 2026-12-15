@@ -874,12 +874,18 @@ export class GameSim {
   }
 
   _resolveBuildingCollision(u) {
-    for (let i = 0; i < this.op.buildings.length; i++) {
-      const b = this.op.buildings[i];
+    const ux = u.x;
+    const uy = u.y;
+    const ur = u.radius;
+    const bldgs = this.op.buildings;
+    for (let i = 0; i < bldgs.length; i++) {
+      const b = bldgs[i];
       if (b.destroyed) continue;
-      const dx = u.x - b.x;
-      const dy = u.y - b.y;
-      const minD = u.radius + b.radius;
+      const minD = ur + b.radius;
+      const dx = ux - b.x;
+      if (dx > minD || dx < -minD) continue;
+      const dy = uy - b.y;
+      if (dy > minD || dy < -minD) continue;
       const d2 = dx * dx + dy * dy;
       if (d2 < minD * minD && d2 > 0.01) {
         const d = Math.sqrt(d2);

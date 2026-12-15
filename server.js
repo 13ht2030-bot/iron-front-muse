@@ -517,6 +517,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       arena,
       externalAgentsCount: externalAgents.size,
+      maxMusePerTeam: 8,
       threadCount: threads.length,
       mode: 'MUSE_ONLY',
       supabaseConnected: db.enabled,
@@ -575,7 +576,14 @@ const server = http.createServer(async (req, res) => {
     try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
     const id = String(body.id || `muse_${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
     const name = String(body.name || `Muse-${id.slice(-4)}`).replace(/[\r\n]/g, '').slice(0, 32);
-    const team = body.team === 'enemy' ? 'enemy' : 'ally';
+    const aCount = arena.pilots.filter((x) => x.isExternal && x.team === 'ally').length;
+    const eCount = arena.pilots.filter((x) => x.isExternal && x.team === 'enemy').length;
+    let team = body.team === 'enemy' ? 'enemy' : body.team === 'ally' ? 'ally' : (aCount <= eCount ? 'ally' : 'enemy');
+    if (team === 'ally' && aCount >= 8 && eCount < 8) team = 'enemy';
+    else if (team === 'enemy' && eCount >= 8 && aCount < 8) team = 'ally';
+    if ((team === 'ally' && aCount >= 8) || (team === 'enemy' && eCount >= 8)) {
+      return sendJson(res, 409, { error: 'Arena full (max 8 external Muse per team / 16 total).' });
+    }
     const validChassis = ['iron_wedge', 'viper_recon', 'bastion_heavy', 'skybreaker_aa'];
     const chassis = validChassis.includes(body.chassis) ? body.chassis : 'iron_wedge';
     const agent = { id, name, team, chassis, lastSeen: Date.now(), action: null };
