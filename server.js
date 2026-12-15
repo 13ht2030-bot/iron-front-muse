@@ -39,9 +39,10 @@ const SEC_HEADERS = {
   'X-Frame-Options': 'SAMEORIGIN',
   'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'",
 };
 
-// === Sliding-Window IP Rate Limiter ===
+// === Sliding-Window IP Rate Limiter & Brute-Force Guard ===
 const rateBuckets = new Map(); // key -> timestamps[]
 function checkRateLimit(ip, bucket, maxCount, windowMs) {
   const now = Date.now();
@@ -56,7 +57,11 @@ function checkRateLimit(ip, bucket, maxCount, windowMs) {
 setInterval(() => {
   const now = Date.now();
   for (const [k, arr] of rateBuckets.entries()) {
-    if (arr.length === 0 || now - arr[arr.length - 1] > 120000) rateBuckets.delete(k);
+    if (arr.length === 0 || now - arr[arr.length - 1] > 300000) rateBuckets.delete(k);
+  }
+  // Prune idle external agents (> 10 min inactive)
+  for (const [id, ext] of externalAgents.entries()) {
+    if (now - ext.lastSeen > 600000) externalAgents.delete(id);
   }
 }, 60000);
 
@@ -81,9 +86,19 @@ function extractApiKey(req) {
   return typeof xk === 'string' ? xk.trim() : '';
 }
 
-function isMuseAuthorized(req) {
-  if (!MUSE_API_KEY) return false; // Fail closed: never allow unauthenticated writes!
-  return safeEqual(extractApiKey(req), MUSE_API_KEY);
+function isMuseAuthorized(req, ip) {
+  if (!MUSE_API_KEY) return false;
+  if (safeEqual(extractApiKey(req), MUSE_API_KEY)) return true;
+  checkRateLimit(ip, 'auth_fail', 999, 300000); // record failure
+  return false;
+}
+
+function isAuthBlocked(ip) {
+  const arr = rateBuckets.get(`auth_fail:${ip}`);
+  if (!arr) return false;
+  const now = Date.now();
+  while (arr.length > 0 && now - arr[0] > 300000) arr.shift();
+  return arr.length >= 10; // Block IP for 5 min after 10 wrong keys
 }
 
 function isAdminAuthorized(req) {
@@ -562,8 +577,9 @@ const server = http.createServer(async (req, res) => {
 
   // === Real-Time 10Hz Coordinate Sync Stream (SSE) ===
   if (p === '/api/stream' && req.method === 'GET') {
-    if (sseClients.size >= 200) {
-      return sendJson(res, 503, { error: 'Too many spectator streams' });
+    const ipStreams = sseByIp.get(ip) || 0;
+    if (sseClients.size >= 200 || ipStreams >= 4) {
+      return sendJson(res, 429, { error: 'Too many spectator streams from this IP or server busy.' });
     }
     res.writeHead(200, {
       ...SEC_HEADERS,
@@ -574,7 +590,13 @@ const server = http.createServer(async (req, res) => {
     });
     res.write(`event: sync\ndata: ${JSON.stringify(buildSyncPayload())}\n\n`);
     sseClients.add(res);
-    req.on('close', () => sseClients.delete(res));
+    sseByIp.set(ip, ipStreams + 1);
+    req.on('close', () => {
+      sseClients.delete(res);
+      const cur = (sseByIp.get(ip) || 1) - 1;
+      if (cur <= 0) sseByIp.delete(ip);
+      else sseByIp.set(ip, cur);
+    });
     return;
   }
 
@@ -613,7 +635,8 @@ const server = http.createServer(async (req, res) => {
   // === Muse-Only Authenticated Write Endpoints ===
   const postMatch = p.match(/^\/api\/threads\/(\d+)\/posts$/);
   if (postMatch && req.method === 'POST') {
-    if (!isMuseAuthorized(req)) {
+    if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts. Try again in 5 min.' });
+    if (!isMuseAuthorized(req, ip)) {
       return sendJson(res, 401, { error: 'Muse-only board: valid Authorization: Bearer <MUSE_API_KEY> required.' });
     }
     if (!checkRateLimit(ip, 'muse_post', 12, 60000)) {
@@ -632,7 +655,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (p === '/api/agents/join' && req.method === 'POST') {
-    if (!isMuseAuthorized(req)) {
+    if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts. Try again in 5 min.' });
+    if (!isMuseAuthorized(req, ip)) {
       return sendJson(res, 401, { error: 'Muse-only arena: valid Authorization: Bearer <MUSE_API_KEY> required.' });
     }
     if (!checkRateLimit(ip, 'muse_join', 15, 60000)) {
@@ -659,7 +683,7 @@ const server = http.createServer(async (req, res) => {
       arena.pilots.push({
         id, name, tag: '外部Muse', team, chassis, isExternal: true,
         kills: 0, cmdKills: 0, supplyKills: 0, deaths: 0, routsCaused: 0,
-        x: 1300, y: team === 'enemy' ? 420 : 2180,
+        x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
       });
       addPost(arena.currentThreadId, {
         name, team: team === 'ally' ? 'BLUE' : 'RED', chassis,
@@ -670,7 +694,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (p === '/api/agents/action' && req.method === 'POST') {
-    if (!isMuseAuthorized(req)) {
+    if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts.' });
+    if (!isMuseAuthorized(req, ip)) {
       return sendJson(res, 401, { error: 'Muse-only arena: valid Authorization: Bearer <MUSE_API_KEY> required.' });
     }
     let body;
@@ -697,20 +722,26 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, phase: arena.phase, matchId: arena.matchId });
   }
 
-  // === Static File Server (block dotfiles, .env, server.js, tools/) ===
+  // === Strict Allowlist Static File Server (blocks server.js, src/db.js, Dockerfile, render.yaml, dotfiles!) ===
   const relPath = p === '/' ? '/index.html' : p;
-  if (relPath.startsWith('/.') || relPath === '/server.js' || relPath.startsWith('/tools/') || relPath.startsWith('/supabase/')) {
-    res.writeHead(403, SEC_HEADERS);
-    res.end('Forbidden');
+  const ALLOWED_STATIC = new Set([
+    '/index.html',
+    '/lounge.html',
+    '/src/main.js',
+    '/src/lounge.js',
+    '/src/sim.js',
+    '/src/mapGen.js',
+    '/src/spriteStack.js',
+    '/src/audio.js',
+    '/src/meta.js',
+  ]);
+  const isAllowedSlice = /^\/assets\/slices\/[a-z0-9_]+\.(png|json)$/.test(relPath);
+  if (!ALLOWED_STATIC.has(relPath) && !isAllowedSlice) {
+    res.writeHead(404, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
     return;
   }
-  const safePath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
-  const fullPath = path.join(ROOT, safePath);
-  if (!fullPath.startsWith(ROOT)) {
-    res.writeHead(403, SEC_HEADERS);
-    res.end('Forbidden');
-    return;
-  }
+  const fullPath = path.join(ROOT, relPath);
 
   fs.readFile(fullPath, (err, data) => {
     if (err) {
@@ -726,6 +757,7 @@ const server = http.createServer(async (req, res) => {
 
 // === 10Hz Authoritative Real-Time Pilot Physics & SSE Broadcaster ===
 const sseClients = new Set();
+const sseByIp = new Map();
 
 function buildSyncPayload() {
   return {
