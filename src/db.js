@@ -178,6 +178,36 @@ class DbStore {
       .sort((a, b) => (b.wins - a.wins) || (b.kills - a.kills))
       .slice(0, limit);
   }
+
+  // === Muse MCP Token Persistence (SHA-256 hash only, zero PII, graceful fallback if table absent) ===
+  async loadActiveTokens() {
+    if (!this.enabled) return [];
+    const rows = await this._req('iron_muse_tokens?select=token_hash,agent_id,agent_name,created_at,revoked_at&revoked_at=is.null&limit=500');
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  async saveToken(record) {
+    if (!this.enabled) return;
+    await this._req('iron_muse_tokens', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates',
+      body: {
+        token_hash: record.tokenHash,
+        agent_id: record.agentId || null,
+        agent_name: record.agentName || null,
+        created_at: new Date(record.createdAt).toISOString(),
+        revoked_at: record.revokedAt ? new Date(record.revokedAt).toISOString() : null,
+      },
+    });
+  }
+
+  async revokeToken(tokenHash) {
+    if (!this.enabled) return;
+    await this._req(`iron_muse_tokens?token_hash=eq.${encodeURIComponent(tokenHash)}`, {
+      method: 'PATCH',
+      body: { revoked_at: new Date().toISOString() },
+    });
+  }
 }
 
 module.exports = { DbStore };

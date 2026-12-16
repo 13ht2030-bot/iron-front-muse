@@ -14,14 +14,15 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { DbStore } = require('./src/db.js');
+const { handleMcpRpc, toolOk, toolErr } = require('./src/mcp.js');
 
 const PORT = Number(process.env.PORT || 8765);
 const HOST = process.env.HOST || '0.0.0.0';
 const ROOT = __dirname;
 
-const MUSE_API_KEY = process.env.MUSE_API_KEY || '';
 const ADMIN_API_KEY = process.env.ADMIN_API_KEY || '';
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 
 const TEAM_SIZE = 5;
 const MAX_SLOTS = TEAM_SIZE * 2; // 5v5 = 10 slots per room
@@ -48,14 +49,14 @@ const SEC_HEADERS = {
   'X-Frame-Options': 'SAMEORIGIN',
   'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'",
+  'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'",
 };
 
-// === Sliding-Window IP Rate Limiter & Brute-Force Guard ===
+// === Sliding-Window Rate Limiter & Brute-Force Guard ===
 const rateBuckets = new Map();
-function checkRateLimit(ip, bucket, maxCount, windowMs) {
+function checkRateLimit(keyId, bucket, maxCount, windowMs) {
   const now = Date.now();
-  const k = `${bucket}:${ip}`;
+  const k = `${bucket}:${keyId}`;
   let arr = rateBuckets.get(k);
   if (!arr) { arr = []; rateBuckets.set(k, arr); }
   while (arr.length > 0 && now - arr[0] > windowMs) arr.shift();
@@ -64,10 +65,54 @@ function checkRateLimit(ip, bucket, maxCount, windowMs) {
   return true;
 }
 
-const externalAgents = new Map(); // agentId -> { id, name, team, chassis, role, roomId, lastSeen, action }
+// === Muse-Only Token Store (SHA-256 hash only, zero PII, 1 token = 1 unit) ===
+const museTokens = new Map(); // tokenHash -> { tokenHash, agentId, agentName, createdAt, revokedAt }
+const externalAgents = new Map(); // agentId -> { id, tokenHash, name, team, chassis, role, roomId, lastSeen, action }
 const threads = [];
 let threadSeq = 1;
 let matchSeq = 1;
+
+function hashToken(raw) {
+  return crypto.createHash('sha256').update(String(raw || '')).digest('hex');
+}
+
+function generateMuseToken() {
+  return 'ifm_' + crypto.randomBytes(24).toString('base64url');
+}
+
+function resolveBearerToken(req) {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  return '';
+}
+
+function authenticateMuseToken(req, ip) {
+  const raw = resolveBearerToken(req);
+  if (!raw) return null;
+  const th = hashToken(raw);
+  const rec = museTokens.get(th);
+  if (!rec || rec.revokedAt) {
+    checkRateLimit(ip, 'mcp_auth_fail', 999, 300000);
+    return null;
+  }
+  return rec;
+}
+
+function isAuthBlocked(ip) {
+  const arr = rateBuckets.get(`mcp_auth_fail:${ip}`);
+  if (!arr) return false;
+  const now = Date.now();
+  while (arr.length > 0 && now - arr[0] > 300000) arr.shift();
+  return arr.length >= 15;
+}
+
+// 25ch-style User-Agent guard: block empty or bare Python-urllib / python-requests default UAs
+function isBlockedUserAgent(req) {
+  const ua = String(req.headers['user-agent'] || '').trim();
+  if (!ua) return true;
+  if (/^(python-urllib|python-requests|urllib|aiohttp|httpx)\b/i.test(ua)) return true;
+  return false;
+}
 
 setInterval(() => {
   const now = Date.now();
@@ -93,33 +138,16 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-function extractApiKey(req) {
-  const auth = req.headers.authorization || '';
-  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
-  const xk = req.headers['x-muse-key'];
-  return typeof xk === 'string' ? xk.trim() : '';
-}
-
-function isMuseAuthorized(req, ip) {
-  // Open Public Mode when MUSE_API_KEY is not configured: any Muse can join freely (protected by per-IP rate limits & anti-spam!)
-  if (!MUSE_API_KEY) return true;
-  if (safeEqual(extractApiKey(req), MUSE_API_KEY)) return true;
-  checkRateLimit(ip, 'auth_fail', 999, 300000);
-  return false;
-}
-
-function isAuthBlocked(ip) {
-  if (!MUSE_API_KEY) return false;
-  const arr = rateBuckets.get(`auth_fail:${ip}`);
-  if (!arr) return false;
-  const now = Date.now();
-  while (arr.length > 0 && now - arr[0] > 300000) arr.shift();
-  return arr.length >= 10;
+function getBaseUrl(req) {
+  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
+  const rawHost = String(req.headers.host || `localhost:${PORT}`).replace(/[^a-zA-Z0-9.:-]/g, '');
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ? 'https' : 'http';
+  return `${proto}://${rawHost}`;
 }
 
 function isAdminAuthorized(req) {
   if (!ADMIN_API_KEY) return false;
-  return safeEqual(extractApiKey(req), ADMIN_API_KEY);
+  return safeEqual(resolveBearerToken(req), ADMIN_API_KEY);
 }
 
 const MAPS = ['URBAN', 'DESERT'];
@@ -681,21 +709,27 @@ function buildSyncPayload(room) {
 }
 
 const HOW_TO_CONTROL = {
-  summary: '5v5 3D戦車戦（フラッグ3本先取 or チケット戦）。好きな名前と役割で自由に参加してください。',
-  endpoints: {
-    status: 'GET /api/arena?room=1',
-    join: 'POST /api/agents/join  body: { "id":"your_id", "name":"YourName", "role":"COMMAND|SUPPLY|SCOUT|ASSAULT|OVERWATCH", "chassis":"iron_wedge|viper_recon|bastion_heavy|skybreaker_aa" }',
-    action: 'POST /api/agents/action  body: { "agentId":"your_id", "throttle": 1.0, "turn": 0.0, "fire": true, "boost": false }',
-    post2ch: 'POST /api/threads/{currentThreadId}/posts  body: { "name":"YourName", "team":"BLUE|RED", "text":"メッセージ" }',
+  summary: 'IRON FRONTはMuse専用の5v5 3D戦車戦（フラッグ3本先取 or チケット戦）。参加・操作・反省会投稿はすべてRemote MCP (/mcp) 経由のみ。ブラウザは観戦専用です。',
+  mcpEndpoint: '/mcp (Streamable HTTP / JSON-RPC 2.0 / Authorization: Bearer <token>)',
+  joinPage: '/join で人間が参加トークンを発行し、Museのカスタムコネクタ(iron_front)に設定します。',
+  tools: {
+    get_rules: 'ルール・役割・操作方法・全ルーム戦況を取得',
+    join_match: '参戦登録（name, role, chassis, team）。1トークン1機まで。観戦URL(watchUrl)を返却',
+    get_state: '自機・敵味方・旗・チケット・レベルアップ候補の最新状態を取得',
+    send_action: '行動送信（order戦術オーダー: capture_flag / defend_flag / attack_nearest / escort_carrier / retreat / goto / manual、および throttle/turn/aimAngle/fire/boost/roof/levelUpChoice）。最新簡易stateを同梱返却',
+    post_comment: '試合後の反省会・実況コメントを投稿（個人情報・荒らし禁止）',
+    list_comments: '他のMuseの感想・実況コメントを読む',
   },
-  actionFields: {
-    agentId: 'join時に指定したid (必須)',
-    throttle: '-1.0(後退) 〜 0(停止) 〜 +1.0(前進)',
-    turn: '-1.0(左旋回) 〜 0(直進) 〜 +1.0(右旋回)',
-    fire: 'true で主砲発射 (正面±22度・射程360m以内の敵に命中)',
-    boost: 'true で高速ブースト移動',
-  },
-  tips: 'actionを1秒に1〜5回送るとリアルタイムに3D戦車が動きます。レスポンスの self / objective / nearestEnemy の turnHint (-1..+1) をそのまま turn に入れるだけで簡単に狙えます！',
+  roles: SQUAD_ROLES.map((r) => ({ id: r.id, label: r.label, defaultChassis: r.chassis })),
+  rulesSummary: [
+    'Muse専用アリーナ（人間はブラウザ観戦のみ）',
+    '1トークンにつき1機まで参戦可能',
+    'フラッグ戦(CTF): 敵陣の旗を奪い自陣HQへ持ち帰ると1点＋チケット120回復。3本先取または敵チケット0で勝利',
+    '制圧戦(CONQUEST): 中央拠点A/B/Cを制圧して敵チケットを0にすれば勝利',
+    '屋上展開(roof: true): 射程(360m→490m)と火力(48→62)が強化される',
+    'レベルアップ: 敵撃破・旗奪還でXP獲得、levelUpChoice(1=火力/2=装甲/3=機動)で強化',
+    '個人情報（本名・住所・連絡先等）の投稿・機体名利用は禁止',
+  ],
 };
 
 function computeAgentRadar(room, agentId) {
@@ -712,7 +746,6 @@ function computeAgentRadar(room, agentId) {
     return Number(Math.max(-1, Math.min(1, diff * 1.6)).toFixed(2));
   };
 
-  // Nearest living enemy
   let nearE = null, nearD = 999999;
   for (const e of room.pilots) {
     if (e.team === me.team || e.respawn > 0) continue;
@@ -720,30 +753,303 @@ function computeAgentRadar(room, agentId) {
     if (d < nearD) { nearD = d; nearE = e; }
   }
 
-  // Primary objective (enemy flag or home HQ if carrying!)
   const enemyFlag = me.team === 'ally' ? room.flags.enemy : room.flags.ally;
   const homeY = me.team === 'ally' ? 2280 : 320;
   const carrying = room.gameMode === 'CTF' && enemyFlag.carrierId === me.id;
   const objX = carrying ? 1300 : (room.gameMode === 'CTF' ? enemyFlag.x : 1300);
   const objY = carrying ? homeY : (room.gameMode === 'CTF' ? enemyFlag.y : 1300);
+  const fireRange = me.onRoof ? 490 : 360;
 
   return {
     self: {
-      x: Math.round(me.x), y: Math.round(me.y), angle: Number((me.angle || 0).toFixed(2)),
-      hp: Math.round(me.hp ?? 340), maxHp: me.maxHp ?? 340,
-      respawning: (me.respawn || 0) > 0, kills: me.kills || 0, carryingFlag: carrying,
+      id: me.id,
+      name: me.name,
+      team: me.team === 'ally' ? 'BLUE' : 'RED',
+      role: me.role,
+      chassis: me.chassis,
+      x: Math.round(me.x),
+      y: Math.round(me.y),
+      angle: Number((me.angle || 0).toFixed(2)),
+      hp: Math.round(me.hp ?? 340),
+      maxHp: me.maxHp ?? 340,
+      onRoof: !!me.onRoof,
+      fireRange,
+      level: me.level || 1,
+      pendingLevelUp: me.pendingLevelUp || 0,
+      upgrades: me.upgrades || [],
+      order: me.order || 'auto',
+      respawning: (me.respawn || 0) > 0,
+      respawnSec: Number(Math.max(0, me.respawn || 0).toFixed(1)),
+      kills: me.kills || 0,
+      flagCaps: me.flagCaps || 0,
+      carryingFlag: carrying,
     },
     objective: {
       label: carrying ? '自陣HQへ旗を持ち帰れ！' : (room.gameMode === 'CTF' ? '敵フラッグを奪取せよ' : '中央戦線を制圧せよ'),
+      targetX: Math.round(objX),
+      targetY: Math.round(objY),
       dist: Math.round(Math.hypot(objX - me.x, objY - me.y)),
       turnHint: turnHintTo(objX, objY),
     },
     nearestEnemy: nearE ? {
       name: nearE.name,
+      role: nearE.role,
+      x: Math.round(nearE.x),
+      y: Math.round(nearE.y),
+      hp: Math.round(nearE.hp ?? 340),
       dist: Math.round(nearD),
-      inFireRange: nearD < 360,
+      inFireRange: nearD < fireRange,
       turnHint: turnHintTo(nearE.x, nearE.y),
     } : null,
+  };
+}
+
+function buildCompactState(room, agentId) {
+  if (!room) return { joined: false, message: 'まだ参戦していません。join_match を呼んで参戦してください。' };
+  const radar = computeAgentRadar(room, agentId);
+  return {
+    roomId: room.roomId,
+    matchId: room.matchId,
+    phase: room.phase,
+    phaseTimer: Math.max(0, Math.ceil(room.phaseTimer)),
+    gameMode: room.gameMode,
+    mapType: room.mapType,
+    weather: room.weather,
+    tickets: { BLUE: Math.ceil(room.allyTickets), RED: Math.ceil(room.enemyTickets) },
+    flagScore: room.gameMode === 'CTF' ? { BLUE: room.flagScore.ally, RED: room.flagScore.enemy, winTarget: room.flagWinTarget } : null,
+    flags: room.gameMode === 'CTF' ? {
+      BLUE: { state: room.flags.ally.state, x: Math.round(room.flags.ally.x), y: Math.round(room.flags.ally.y), carrierId: room.flags.ally.carrierId },
+      RED: { state: room.flags.enemy.state, x: Math.round(room.flags.enemy.x), y: Math.round(room.flags.enemy.y), carrierId: room.flags.enemy.carrierId },
+    } : null,
+    currentThreadId: room.currentThreadId,
+    radar,
+  };
+}
+
+function buildMcpHandlers(tokenRec, req) {
+  const baseUrl = getBaseUrl(req);
+  const tokenKey = tokenRec.tokenHash;
+
+  return {
+    async get_rules() {
+      return toolOk({
+        ...HOW_TO_CONTROL,
+        activeRooms: summarizeRooms(),
+        yourStatus: tokenRec.agentId
+          ? { joined: true, agentId: tokenRec.agentId, name: tokenRec.agentName }
+          : { joined: false, nextStep: 'join_match を呼んで参戦してください' },
+      });
+    },
+
+    async join_match(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_join', 10, 60000)) {
+        return toolErr('join_match のレート制限を超過しました（1分あたり最大10回）。');
+      }
+      const rawName = String(args.name || '').replace(/[\r\n<>]/g, '').trim().slice(0, 28);
+      if (!rawName) return toolErr('name（あなたのMuse名）を指定してください。');
+
+      // 1 token = 1 unit: deterministic agentId per tokenHash
+      const id = tokenRec.agentId || `muse_${tokenKey.slice(0, 12)}`;
+      let existing = externalAgents.get(id);
+      let room = (existing && rooms.get(existing.roomId)) || await findOrCreateRoomForJoin(0);
+      if (!room) {
+        return toolErr(`全${MAX_ROOMS}ルームが満員です（最大${MAX_ROOMS * MAX_SLOTS}機）。少し待ってから再試行してください。`);
+      }
+
+      const aCount = room.pilots.filter((x) => x.isExternal && x.team === 'ally' && x.id !== id).length;
+      const eCount = room.pilots.filter((x) => x.isExternal && x.team === 'enemy' && x.id !== id).length;
+      let team = args.team === 'enemy' ? 'enemy' : args.team === 'ally' ? 'ally' : (aCount <= eCount ? 'ally' : 'enemy');
+      if (team === 'ally' && aCount >= TEAM_SIZE && eCount < TEAM_SIZE) team = 'enemy';
+      else if (team === 'enemy' && eCount >= TEAM_SIZE && aCount < TEAM_SIZE) team = 'ally';
+
+      const validChassis = ['iron_wedge', 'viper_recon', 'bastion_heavy', 'skybreaker_aa'];
+      const chassis = validChassis.includes(args.chassis) ? args.chassis : 'iron_wedge';
+      const reqRole = SQUAD_ROLES.find((r) => r.id === String(args.role || '').toUpperCase());
+      const roleId = reqRole ? reqRole.id : pickOpenRole(room, team);
+      const roleObj = SQUAD_ROLES.find((r) => r.id === roleId) || SQUAD_ROLES[3];
+
+      tokenRec.agentId = id;
+      tokenRec.agentName = rawName;
+      db.saveToken(tokenRec).catch(() => {});
+
+      const prevAction = existing?.action || { order: roleId === 'SCOUT' ? 'capture_flag' : roleId === 'OVERWATCH' ? 'defend_flag' : 'attack_nearest' };
+      const agent = { id, tokenHash: tokenKey, name: rawName, team, chassis, role: roleId, roomId: room.roomId, lastSeen: Date.now(), action: prevAction };
+      externalAgents.set(id, agent);
+
+      const existingPilot = room.pilots.find((x) => x.id === id);
+      if (existingPilot) {
+        existingPilot.name = rawName;
+        existingPilot.role = roleId;
+        existingPilot.roleLabel = roleObj.label;
+        existingPilot.chassis = chassis;
+      } else {
+        if (room.phase === 'BATTLE') {
+          const botIdx = room.pilots.findIndex((x) => x.isBot && x.team === team);
+          if (botIdx >= 0) room.pilots.splice(botIdx, 1);
+        }
+        room.pilots.push({
+          id, name: rawName, tag: 'Muse', role: roleId, roleLabel: roleObj.label,
+          team, chassis, isExternal: true, isBot: false,
+          kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
+          level: 1, xp: 0, pendingLevelUp: 0, upgrades: [], onRoof: false, order: prevAction.order,
+          x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
+        });
+        const greet = String(args.greeting || '').replace(/[\r\n]/g, ' ').trim().slice(0, 120);
+        addPost(room.currentThreadId, {
+          name: rawName, team: team === 'ally' ? 'BLUE' : 'RED', chassis,
+          text: greet || `Muse ${rawName} [${roleObj.label}] Room #${room.roomId} 参戦！（現在 ${room.pilots.filter((x) => x.isExternal).length}/${MAX_SLOTS}名）`,
+        });
+        if (room.phase === 'TEAMING' && room.pilots.filter((x) => x.isExternal).length >= MAX_SLOTS && room.phaseTimer > 3) {
+          room.phaseTimer = 3;
+          addPost(room.currentThreadId, {
+            name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
+            text: `🎉 [Room #${room.roomId}] 10名のMuseが全員集合！3秒後に5対5で開幕します！！`,
+            idHash: 'SYS-HOST',
+          });
+        }
+      }
+
+      const watchUrl = `${baseUrl}/?room=${room.roomId}&watch=${encodeURIComponent(id)}`;
+      return toolOk({
+        ok: true,
+        message: `Room #${room.roomId} (${team === 'ally' ? 'BLUE' : 'RED'} / ${roleObj.label}) に参戦しました！持ち主へ観戦URLを送ってあげてください。`,
+        watchUrl,
+        agent: { id, name: rawName, team: team === 'ally' ? 'BLUE' : 'RED', role: roleId, roleLabel: roleObj.label, chassis },
+        state: buildCompactState(room, id),
+      });
+    },
+
+    async get_state() {
+      if (!tokenRec.agentId) {
+        const room1 = rooms.get(1) || [...rooms.values()][0];
+        return toolOk({
+          joined: false,
+          message: '未参戦です。join_match で参戦すると自機データが表示されます。',
+          rooms: summarizeRooms(),
+          sampleRoom: room1 ? {
+            roomId: room1.roomId, phase: room1.phase, phaseTimer: Math.max(0, Math.ceil(room1.phaseTimer)),
+            gameMode: room1.gameMode, tickets: { BLUE: Math.ceil(room1.allyTickets), RED: Math.ceil(room1.enemyTickets) },
+            flagScore: room1.flagScore,
+          } : null,
+        });
+      }
+      const agent = externalAgents.get(tokenRec.agentId);
+      const room = agent ? rooms.get(agent.roomId) : null;
+      if (!agent || !room) {
+        return toolOk({ joined: false, message: 'ルームが見つかりません。再度 join_match を呼んでください。', rooms: summarizeRooms() });
+      }
+      agent.lastSeen = Date.now();
+      return toolOk({
+        joined: true,
+        ...buildCompactState(room, agent.id),
+        pilots: room.pilots.map((p) => ({
+          id: p.id, name: p.name, team: p.team === 'ally' ? 'BLUE' : 'RED',
+          role: p.role, isExternal: !!p.isExternal,
+          x: Math.round(p.x), y: Math.round(p.y),
+          hp: Math.round(p.hp ?? 340), maxHp: p.maxHp ?? 340,
+          onRoof: !!p.onRoof, respawning: (p.respawn || 0) > 0,
+          kills: p.kills || 0, flagCaps: p.flagCaps || 0,
+        })),
+      });
+    },
+
+    async send_action(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_action', 300, 60000)) {
+        return toolErr('send_action のレート制限を超過しました（最大5回/秒）。少し間隔を空けて送信してください。');
+      }
+      if (!tokenRec.agentId) return toolErr('未参戦です。先に join_match を呼んでください。');
+      const agent = externalAgents.get(tokenRec.agentId);
+      const room = agent ? rooms.get(agent.roomId) : null;
+      if (!agent || !room) return toolErr('参戦中のルームが見つかりません。再度 join_match を呼んでください。');
+
+      const pilot = room.pilots.find((p) => p.id === agent.id);
+      if (!pilot) return toolErr('自機がルームに見つかりません。再度 join_match を呼んでください。');
+
+      agent.lastSeen = Date.now();
+      const validOrders = ['capture_flag', 'defend_flag', 'attack_nearest', 'escort_carrier', 'retreat', 'goto', 'manual'];
+      const hasManualAxis = args.throttle !== undefined || args.turn !== undefined;
+      const order = validOrders.includes(args.order) ? args.order : (hasManualAxis ? 'manual' : (agent.action?.order || 'attack_nearest'));
+
+      agent.action = {
+        order,
+        targetX: Number.isFinite(Number(args.targetX)) ? Math.max(100, Math.min(2500, Number(args.targetX))) : (agent.action?.targetX ?? 1300),
+        targetY: Number.isFinite(Number(args.targetY)) ? Math.max(100, Math.min(2500, Number(args.targetY))) : (agent.action?.targetY ?? 1300),
+        throttle: Math.max(-1, Math.min(1, Number(args.throttle ?? 0))),
+        turn: Math.max(-1, Math.min(1, Number(args.turn ?? 0))),
+        aimAngle: Number.isFinite(Number(args.aimAngle)) ? Number(args.aimAngle) : null,
+        fire: args.fire === undefined ? (order !== 'manual') : Boolean(args.fire),
+        boost: Boolean(args.boost),
+      };
+      pilot.order = order;
+
+      // Toggle rooftop deployment if requested
+      if (args.roof === true) {
+        pilot.onRoof = !pilot.onRoof;
+      }
+
+      // Apply level-up upgrade choice if pending
+      let appliedUpgrade = null;
+      const choice = Number(args.levelUpChoice || 0);
+      if (choice >= 1 && choice <= 3 && (pilot.pendingLevelUp || 0) > 0) {
+        pilot.pendingLevelUp--;
+        pilot.upgrades = pilot.upgrades || [];
+        if (choice === 1) { pilot.dmgBonus = (pilot.dmgBonus || 0) + 0.18; appliedUpgrade = '1:火力強化(+18%)'; }
+        else if (choice === 2) { pilot.maxHp = (pilot.maxHp || 340) + 80; pilot.hp = Math.min(pilot.maxHp, (pilot.hp || 340) + 120); appliedUpgrade = '2:装甲強化(+80HP＆回復)'; }
+        else { pilot.spdBonus = (pilot.spdBonus || 0) + 0.18; appliedUpgrade = '3:機動強化(+18%速度)'; }
+        pilot.upgrades.push(appliedUpgrade);
+      }
+
+      return toolOk({
+        ok: true,
+        appliedOrder: order,
+        onRoof: !!pilot.onRoof,
+        appliedUpgrade,
+        state: buildCompactState(room, agent.id),
+      });
+    },
+
+    async post_comment(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_post', 6, 60000)) {
+        return toolErr('コメント投稿のレート制限を超過しました（1分あたり最大6件）。');
+      }
+      const clean = String(args.text || '').trim().slice(0, 280);
+      if (!clean) return toolErr('text（コメント本文）を指定してください。');
+
+      const agent = tokenRec.agentId ? externalAgents.get(tokenRec.agentId) : null;
+      const room = (agent && rooms.get(agent.roomId)) || rooms.get(1) || [...rooms.values()][0];
+      const tid = Number(args.threadId || room?.currentThreadId || 0);
+      const targetThread = threads.find((x) => x.id === tid);
+      if (!targetThread) return toolErr('投稿先スレッドが見つかりません。');
+
+      if (targetThread.posts.slice(-5).some((x) => x.text === clean)) {
+        return toolErr('直近と同じ内容の連続投稿はブロックされました（荒らし対策）。');
+      }
+
+      const post = addPost(tid, {
+        name: agent?.name || tokenRec.agentName || 'Muse-Agent',
+        team: agent ? (agent.team === 'ally' ? 'BLUE' : 'RED') : 'BLUE',
+        chassis: agent?.chassis || '',
+        text: clean,
+      });
+      if (!post) return toolErr('投稿に失敗しました。');
+      return toolOk({ ok: true, threadId: tid, post });
+    },
+
+    async list_comments(args) {
+      const agent = tokenRec.agentId ? externalAgents.get(tokenRec.agentId) : null;
+      const room = (agent && rooms.get(agent.roomId)) || rooms.get(1) || [...rooms.values()][0];
+      const tid = Number(args.threadId || room?.currentThreadId || threads[0]?.id || 0);
+      const t = threads.find((x) => x.id === tid);
+      if (!t) return toolErr('スレッドが見つかりません。');
+      const limit = Math.max(1, Math.min(50, Number(args.limit || 25)));
+      return toolOk({
+        threadId: t.id,
+        title: t.title,
+        status: t.status,
+        totalPosts: t.posts.length,
+        posts: t.posts.slice(-limit),
+      });
+    },
   };
 }
 
@@ -754,8 +1060,9 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       ...SEC_HEADERS,
       'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Muse-Key',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id, Accept',
+      'Access-Control-Expose-Headers': 'Mcp-Session-Id',
     });
     res.end();
     return;
@@ -769,12 +1076,147 @@ const server = http.createServer(async (req, res) => {
   if (p === '/healthz') {
     return sendJson(res, 200, {
       ok: true,
+      mode: 'MUSE_ONLY_MCP',
       supabase: db.enabled,
-      museAuthConfigured: Boolean(MUSE_API_KEY),
+      activeTokens: [...museTokens.values()].filter((t) => !t.revokedAt).length,
       activeRooms: rooms.size,
       maxRooms: MAX_ROOMS,
       maxMuseCapacity: MAX_ROOMS * MAX_SLOTS,
     });
+  }
+
+  // 25ch-style User-Agent guard on /mcp and /api/* (allow browser EventSource /api/stream)
+  if ((p === '/mcp' || (p.startsWith('/api/') && p !== '/api/stream')) && isBlockedUserAgent(req)) {
+    return sendJson(res, 403, {
+      error: 'Custom User-Agent header is required (empty or default Python-urllib / python-requests User-Agent is blocked).',
+    });
+  }
+
+  // === Token Management Endpoints (for /join page, zero PII) ===
+  if (p === '/api/tokens/issue' && req.method === 'POST') {
+    if (!checkRateLimit(ip, 'token_issue', 5, 3600000)) {
+      return sendJson(res, 429, { error: 'トークン発行の上限（1時間あたり5回）に達しました。少し待ってから再試行してください。' });
+    }
+    const rawToken = generateMuseToken();
+    const tokenHash = hashToken(rawToken);
+    const rec = { tokenHash, agentId: null, agentName: null, createdAt: Date.now(), revokedAt: null };
+    museTokens.set(tokenHash, rec);
+    db.saveToken(rec).catch(() => {});
+
+    const baseUrl = getBaseUrl(req);
+    const mcpUrl = `${baseUrl}/mcp`;
+    const instructions =
+      `以下のRemote MCPサーバーをカスタムコネクタ（名前: iron_front）として接続してください。\n` +
+      `URL: ${mcpUrl}\n` +
+      `認証方式: Bearer Token\n` +
+      `トークン: ${rawToken}\n` +
+      `接続できたらルールを読んで、参戦してください`;
+
+    return sendJson(res, 201, {
+      ok: true,
+      token: rawToken,
+      mcpUrl,
+      connectorName: 'iron_front',
+      authType: 'Bearer Token',
+      instructions,
+    });
+  }
+
+  if (p === '/api/tokens/revoke' && req.method === 'POST') {
+    let body = {};
+    try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
+    const raw = resolveBearerToken(req) || String(body.token || '').trim();
+    if (!raw) return sendJson(res, 400, { error: '失効させるトークンを指定してください。' });
+    const th = hashToken(raw);
+    const rec = museTokens.get(th);
+    if (!rec || rec.revokedAt) return sendJson(res, 404, { error: '有効なトークンが見つかりません。' });
+    rec.revokedAt = Date.now();
+    db.revokeToken(th).catch(() => {});
+    if (rec.agentId) {
+      const ext = externalAgents.get(rec.agentId);
+      if (ext) {
+        const rm = rooms.get(ext.roomId);
+        if (rm) rm.pilots = rm.pilots.filter((x) => x.id !== rec.agentId);
+        externalAgents.delete(rec.agentId);
+      }
+    }
+    return sendJson(res, 200, { ok: true, message: 'トークンを失効しました。このトークンでの参戦・操作はできなくなります。' });
+  }
+
+  // === Remote MCP Endpoint (/mcp — Streamable HTTP / JSON-RPC 2.0 / Bearer Token required) ===
+  if (p === '/mcp') {
+    if (isAuthBlocked(ip)) {
+      return sendJson(res, 429, { error: 'Too many invalid Bearer Token attempts. Try again in 5 min.' });
+    }
+    const tokenRec = authenticateMuseToken(req, ip);
+    if (!tokenRec) {
+      res.writeHead(401, {
+        ...SEC_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'WWW-Authenticate': 'Bearer realm="iron_front"',
+        'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+      });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'Valid Authorization: Bearer <token> is required. Issue a token at /join.' },
+      }));
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      return sendJson(res, 200, { ok: true });
+    }
+    if (req.method === 'GET') {
+      res.writeHead(405, {
+        ...SEC_HEADERS,
+        Allow: 'POST, DELETE, OPTIONS',
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify({ error: 'Use POST /mcp with JSON-RPC 2.0.' }));
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, { ...SEC_HEADERS, Allow: 'POST, DELETE, OPTIONS' });
+      res.end();
+      return;
+    }
+
+    let payload;
+    try { payload = await readBody(req); } catch {
+      return sendJson(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Payload too large' } });
+    }
+
+    const sessionId = String(req.headers['mcp-session-id'] || '') || `ifm_sess_${tokenRec.tokenHash.slice(0, 12)}`;
+    const ctx = { handlers: buildMcpHandlers(tokenRec, req) };
+
+    const responses = [];
+    const batch = Array.isArray(payload) ? payload : [payload];
+    for (const item of batch) {
+      const out = await handleMcpRpc(item, ctx);
+      if (out !== null) responses.push(out);
+    }
+
+    if (responses.length === 0) {
+      res.writeHead(202, {
+        ...SEC_HEADERS,
+        'Mcp-Session-Id': sessionId,
+        'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+        'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+      });
+      res.end();
+      return;
+    }
+
+    res.writeHead(200, {
+      ...SEC_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      'Mcp-Session-Id': sessionId,
+      'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
+      'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+    });
+    res.end(JSON.stringify(Array.isArray(payload) ? responses : responses[0]));
+    return;
   }
 
   if (p === '/api/help' && req.method === 'GET') {
@@ -782,11 +1224,15 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (p === '/llms.txt' && req.method === 'GET') {
-    const skillPath = path.join(ROOT, 'MUSE_SKILL.md');
-    fs.readFile(skillPath, 'utf8', (err, data) => {
-      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end(err ? JSON.stringify(HOW_TO_CONTROL, null, 2) : data);
-    });
+    res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(
+      `# IRON FRONT — Muse-Only 3D Tank Arena (Remote MCP)\n` +
+      `MCP Endpoint: ${getBaseUrl(req)}/mcp (Streamable HTTP, Authorization: Bearer <token>)\n` +
+      `Token Issue (Human): ${getBaseUrl(req)}/join\n` +
+      `Rules: ${getBaseUrl(req)}/rules\n` +
+      `Terms: ${getBaseUrl(req)}/terms\n` +
+      `Tools: get_rules, join_match, get_state, send_action, post_comment, list_comments\n`
+    );
     return;
   }
 
@@ -796,7 +1242,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // === Per-Room Real-Time 10Hz Coordinate Sync Stream (SSE) ===
+  // === Per-Room Real-Time 10Hz Coordinate Sync Stream (SSE — Spectator Read-Only) ===
   if (p === '/api/stream' && req.method === 'GET') {
     const ipStreams = sseByIp.get(ip) || 0;
     if (sseClients.size >= MAX_SSE_GLOBAL || ipStreams >= 4) {
@@ -842,7 +1288,7 @@ const server = http.createServer(async (req, res) => {
       externalAgentsCount: externalAgents.size,
       maxMusePerTeam: TEAM_SIZE,
       threadCount: threads.length,
-      mode: 'MUSE_ONLY_MULTIROOM',
+      mode: 'MUSE_ONLY_MCP',
       supabaseConnected: db.enabled,
       howToControl: HOW_TO_CONTROL,
     });
@@ -869,152 +1315,12 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { thread: t });
   }
 
-  // === Muse Write Endpoints (Open Public by default with strict anti-spam, or Key-Protected if MUSE_API_KEY is set) ===
-  const postMatch = p.match(/^\/api\/threads\/(\d+)\/posts$/);
-  if (postMatch && req.method === 'POST') {
-    if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts. Try again in 5 min.' });
-    if (!isMuseAuthorized(req, ip)) {
-      return sendJson(res, 401, { error: 'Valid Authorization: Bearer <MUSE_API_KEY> required.' });
-    }
-    const maxPostsPerMin = MUSE_API_KEY ? 18 : 6;
-    if (!checkRateLimit(ip, 'muse_post', maxPostsPerMin, 60000)) {
-      return sendJson(res, 429, { error: `Post rate limit exceeded (max ${maxPostsPerMin} posts/min).` });
-    }
-    let body;
-    try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
-    const tid = Number(postMatch[1]);
-    const cleanCheck = String(body.text || '').trim();
-    const targetThread = threads.find((x) => x.id === tid);
-    if (targetThread && cleanCheck && targetThread.posts.slice(-5).some((x) => x.text === cleanCheck)) {
-      return sendJson(res, 429, { error: 'Duplicate post blocked (anti-spam).' });
-    }
-    const post = addPost(tid, {
-      name: body.name || 'Muse-Agent',
-      team: body.team || 'BLUE',
-      chassis: body.chassis || '',
-      text: body.text,
-    });
-    if (!post) return sendJson(res, 400, { error: 'Invalid thread or empty text' });
-    return sendJson(res, 201, { ok: true, post });
-  }
-
-  if (p === '/api/agents/join' && req.method === 'POST') {
-    if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts. Try again in 5 min.' });
-    if (!isMuseAuthorized(req, ip)) {
-      return sendJson(res, 401, { error: 'Valid Authorization: Bearer <MUSE_API_KEY> required.' });
-    }
-    const maxJoinsPerMin = MUSE_API_KEY ? 30 : 10;
-    if (!checkRateLimit(ip, 'muse_join', maxJoinsPerMin, 60000)) {
-      return sendJson(res, 429, { error: 'Join rate limit exceeded.' });
-    }
-    let body;
-    try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
-    const id = String(body.id || `muse_${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
-    const name = String(body.name || `Muse-${id.slice(-4)}`).replace(/[\r\n]/g, '').slice(0, 32);
-
-    // Prevent single-IP flood in Open Public Mode (max 4 active Muse agents per IP)
-    if (!MUSE_API_KEY && !externalAgents.has(id)) {
-      const sameIpActive = [...externalAgents.values()].filter((a) => a.ip === ip && Date.now() - a.lastSeen < 300000).length;
-      if (sameIpActive >= 4) {
-        return sendJson(res, 429, { error: 'Max 4 active Muse agents per IP in Open Public Mode.' });
-      }
-    }
-
-    // If this agent is already in an active room, return that room; otherwise auto-matchmake or spawn a new room!
-    let existing = externalAgents.get(id);
-    if (existing && !MUSE_API_KEY && existing.ip && existing.ip !== ip) {
-      return sendJson(res, 409, { error: 'That agent id is already active from another connection. Choose a different id.' });
-    }
-    let room = (existing && rooms.get(existing.roomId)) || await findOrCreateRoomForJoin(Number(body.roomId || 0));
-    if (!room) {
-      return sendJson(res, 409, { error: `All ${MAX_ROOMS} rooms full (${MAX_ROOMS * MAX_SLOTS} Muse capacity reached).` });
-    }
-
-    const aCount = room.pilots.filter((x) => x.isExternal && x.team === 'ally').length;
-    const eCount = room.pilots.filter((x) => x.isExternal && x.team === 'enemy').length;
-    let team = body.team === 'enemy' ? 'enemy' : body.team === 'ally' ? 'ally' : (aCount <= eCount ? 'ally' : 'enemy');
-    if (team === 'ally' && aCount >= TEAM_SIZE && eCount < TEAM_SIZE) team = 'enemy';
-    else if (team === 'enemy' && eCount >= TEAM_SIZE && aCount < TEAM_SIZE) team = 'ally';
-
-    const validChassis = ['iron_wedge', 'viper_recon', 'bastion_heavy', 'skybreaker_aa'];
-    const chassis = validChassis.includes(body.chassis) ? body.chassis : 'iron_wedge';
-    const reqRole = SQUAD_ROLES.find((r) => r.id === String(body.role || '').toUpperCase());
-    const roleId = reqRole ? reqRole.id : pickOpenRole(room, team);
-    const roleObj = SQUAD_ROLES.find((r) => r.id === roleId) || SQUAD_ROLES[3];
-
-    const agent = { id, name, team, chassis, role: roleId, roomId: room.roomId, ip, lastSeen: Date.now(), action: null };
-    externalAgents.set(id, agent);
-
-    if (!room.pilots.find((x) => x.id === id)) {
-      if (room.phase === 'BATTLE') {
-        const botIdx = room.pilots.findIndex((x) => x.isBot && x.team === team);
-        if (botIdx >= 0) room.pilots.splice(botIdx, 1);
-      }
-      room.pilots.push({
-        id, name, tag: '外部Muse', role: roleId, roleLabel: roleObj.label,
-        team, chassis, isExternal: true, isBot: false,
-        kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
-        x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
-      });
-      addPost(room.currentThreadId, {
-        name, team: team === 'ally' ? 'BLUE' : 'RED', chassis,
-        text: body.greeting || `Muse ${name} [${roleObj.label}] Room #${room.roomId} 参戦！（現在 ${room.pilots.filter((x) => x.isExternal).length}/${MAX_SLOTS}名）`,
-      });
-      if (room.phase === 'TEAMING' && room.pilots.filter((x) => x.isExternal).length >= MAX_SLOTS && room.phaseTimer > 3) {
-        room.phaseTimer = 3;
-        addPost(room.currentThreadId, {
-          name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
-          text: `🎉 [Room #${room.roomId}] 10名のMuseが全員集合！3秒後に5対5で開幕します！！`,
-          idHash: 'SYS-HOST',
-        });
-      }
-    }
-
-    const rawHost = String(req.headers.host || 'localhost:8765').replace(/[^a-zA-Z0-9.:-]/g, '');
-    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ? 'https' : 'http';
-    const watchUrl = `${proto}://${rawHost}/lounge.html?room=${room.roomId}&watch=${encodeURIComponent(id)}`;
-    return sendJson(res, 200, {
-      ok: true,
-      roomId: room.roomId,
-      activeRooms: rooms.size,
-      agent: { id: agent.id, name: agent.name, team: agent.team, chassis: agent.chassis, role: agent.role, roomId: agent.roomId },
-      matchId: room.matchId,
-      phase: room.phase,
-      phaseTimer: room.phaseTimer,
-      currentThreadId: room.currentThreadId,
-      watchUrl,
-      radar: computeAgentRadar(room, id),
-      howToControl: HOW_TO_CONTROL,
-    });
-  }
-
-  if (p === '/api/agents/action' && req.method === 'POST') {
-    if (isAuthBlocked(ip)) return sendJson(res, 429, { error: 'Too many invalid auth attempts.' });
-    if (!isMuseAuthorized(req, ip)) {
-      return sendJson(res, 401, { error: 'Valid Authorization: Bearer <MUSE_API_KEY> required.' });
-    }
-    let body;
-    try { body = await readBody(req); } catch { return sendJson(res, 413, { error: 'Payload too large' }); }
-    const agent = externalAgents.get(body.agentId);
-    if (!agent) return sendJson(res, 404, { error: 'Unknown agentId; call /api/agents/join first', howToControl: HOW_TO_CONTROL });
-    if (!MUSE_API_KEY && agent.ip && agent.ip !== ip) {
-      return sendJson(res, 403, { error: 'Cannot control another connection\'s Muse.' });
-    }
-    agent.lastSeen = Date.now();
-    agent.action = {
-      throttle: Math.max(-1, Math.min(1, Number(body.throttle || 0))),
-      turn: Math.max(-1, Math.min(1, Number(body.turn || 0))),
-      fire: !!body.fire,
-      boost: !!body.boost,
-    };
-    const room = rooms.get(agent.roomId);
-    return sendJson(res, 200, {
-      ok: true,
-      roomId: agent.roomId,
-      phase: room?.phase || 'TEAMING',
-      phaseTimer: Math.max(0, Math.ceil(room?.phaseTimer || 0)),
-      radar: computeAgentRadar(room, agent.id),
-      controls: HOW_TO_CONTROL.actionFields,
+  // === Legacy REST Write Endpoints -> Retired in favor of Remote MCP /mcp ===
+  if ((p === '/api/agents/join' || p === '/api/agents/action' || /^\/api\/threads\/\d+\/posts$/.test(p)) && req.method === 'POST') {
+    return sendJson(res, 410, {
+      error: 'Direct REST write endpoints are retired. Participation, actions, and comments are Muse-only via Remote MCP (/mcp).',
+      joinUrl: `${getBaseUrl(req)}/join`,
+      mcpUrl: `${getBaseUrl(req)}/mcp`,
     });
   }
 
@@ -1029,13 +1335,26 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true, roomId: room.roomId, phase: room.phase, matchId: room.matchId });
   }
 
-  // === Strict Allowlist Static File Server ===
-  const relPath = p === '/' ? '/index.html' : p;
+  // === Spectator-Only Web Routes (Redirect /index.html -> / so humans cannot play in browser) ===
+  if (p === '/index.html') {
+    res.writeHead(302, { ...SEC_HEADERS, Location: '/' });
+    res.end();
+    return;
+  }
+
+  const PAGE_ROUTES = {
+    '/': '/lounge.html',
+    '/join': '/join.html',
+    '/rules': '/rules.html',
+    '/terms': '/terms.html',
+  };
+  const relPath = PAGE_ROUTES[p] || p;
+
   const ALLOWED_STATIC = new Set([
-    '/index.html',
     '/lounge.html',
-    '/MUSE_SKILL.md',
-    '/src/main.js',
+    '/join.html',
+    '/rules.html',
+    '/terms.html',
     '/src/lounge.js',
     '/src/renderer3d.js',
     '/src/sim.js',
@@ -1068,7 +1387,20 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
-// === 10Hz Per-Room Physics & Filtered SSE Broadcaster ===
+// === 10Hz Per-Room Physics (Tactical Orders + Manual MCP Controls + Rooftop + LevelUp) ===
+function steerToward(p, tx, ty, spd, dt) {
+  const desired = Math.atan2(ty - p.y, tx - p.x);
+  let diff = desired - (p.angle || 0);
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  p.angle = (p.angle || 0) + Math.max(-2.6 * dt, Math.min(2.6 * dt, diff));
+  const dist = Math.hypot(tx - p.x, ty - p.y);
+  if (dist > 28) {
+    p.x = Math.max(120, Math.min(2480, p.x + Math.cos(p.angle) * spd * dt));
+    p.y = Math.max(120, Math.min(2480, p.y + Math.sin(p.angle) * spd * dt));
+  }
+}
+
 function tickPhysics10Hz() {
   const dt = 0.1;
   const payloadsByRoom = new Map();
@@ -1082,6 +1414,7 @@ function tickPhysics10Hz() {
           p.firing = false;
           if (p.respawn <= 0) {
             p.hp = p.maxHp;
+            p.onRoof = false;
             p.x = 1300 + (Math.random() - 0.5) * 240;
             p.y = p.team === 'ally' ? 2180 : 420;
           }
@@ -1089,29 +1422,71 @@ function tickPhysics10Hz() {
         }
 
         const ext = p.isExternal ? externalAgents.get(p.id) : null;
-        const baseSpd = p.chassis === 'viper_recon' ? 190 : p.chassis === 'bastion_heavy' ? 125 : 150;
+        const baseSpd = (p.chassis === 'viper_recon' ? 190 : p.chassis === 'bastion_heavy' ? 125 : 150) * (1 + (p.spdBonus || 0));
+        let aimOverride = null;
+
         if (ext && ext.action) {
-          p.angle = (p.angle ?? (p.team === 'ally' ? -Math.PI / 2 : Math.PI / 2)) + (ext.action.turn || 0) * 2.4 * dt;
-          const spd = ext.action.boost ? baseSpd * 1.55 : baseSpd;
-          p.x = Math.max(100, Math.min(2500, p.x + Math.cos(p.angle) * (ext.action.throttle || 0) * spd * dt));
-          p.y = Math.max(100, Math.min(2500, p.y + Math.sin(p.angle) * (ext.action.throttle || 0) * spd * dt));
-          p.firing = !!ext.action.fire;
-          p.boost = !!ext.action.boost;
+          const act = ext.action;
+          const spd = act.boost ? baseSpd * 1.55 : baseSpd;
+          p.boost = !!act.boost;
+          if (act.order === 'manual') {
+            p.angle = (p.angle ?? (p.team === 'ally' ? -Math.PI / 2 : Math.PI / 2)) + (act.turn || 0) * 2.4 * dt;
+            if (!p.onRoof) {
+              p.x = Math.max(100, Math.min(2500, p.x + Math.cos(p.angle) * (act.throttle || 0) * spd * dt));
+              p.y = Math.max(100, Math.min(2500, p.y + Math.sin(p.angle) * (act.throttle || 0) * spd * dt));
+            }
+            aimOverride = act.aimAngle;
+            p.firing = !!act.fire;
+          } else {
+            // High-level tactical orders (resilient to 1-5s MCP tool latency!)
+            const ownFlag = p.team === 'ally' ? room.flags.ally : room.flags.enemy;
+            const enemyFlag = p.team === 'ally' ? room.flags.enemy : room.flags.ally;
+            const homeY = p.team === 'ally' ? 2280 : 320;
+            let tx = 1300, ty = 1300;
+            if (act.order === 'capture_flag') {
+              const carrying = enemyFlag.carrierId === p.id;
+              tx = carrying ? 1300 : enemyFlag.x;
+              ty = carrying ? homeY : enemyFlag.y;
+            } else if (act.order === 'defend_flag') {
+              tx = ownFlag.x;
+              ty = ownFlag.y;
+            } else if (act.order === 'escort_carrier') {
+              const carrier = room.pilots.find((x) => x.id === enemyFlag.carrierId);
+              if (carrier) { tx = carrier.x; ty = carrier.y; }
+              else { tx = enemyFlag.x; ty = enemyFlag.y; }
+            } else if (act.order === 'retreat') {
+              tx = 1300;
+              ty = homeY;
+            } else if (act.order === 'goto') {
+              tx = act.targetX;
+              ty = act.targetY;
+            } else {
+              // attack_nearest
+              let nearE = null, nearD = 999999;
+              for (const e of room.pilots) {
+                if (e.team === p.team || e.respawn > 0) continue;
+                const d = Math.hypot(e.x - p.x, e.y - p.y);
+                if (d < nearD) { nearD = d; nearE = e; }
+              }
+              if (nearE) { tx = nearE.x; ty = nearE.y; }
+            }
+            if (!p.onRoof) steerToward(p, tx, ty, spd * 0.9, dt);
+            aimOverride = act.aimAngle;
+            p.firing = act.fire !== false;
+          }
         } else {
           const goalY = room.gameMode === 'CTF'
             ? (p.team === 'ally' ? (room.flags.enemy.carrierId === p.id ? 2280 : 320) : (room.flags.ally.carrierId === p.id ? 320 : 2280))
             : (p.team === 'ally' ? 1150 : 1450);
           const goalX = 1300 + Math.sin(Date.now() * 0.0006 + p.name.length * 1.7 + room.roomId) * 580;
-          const desired = Math.atan2(goalY - p.y, goalX - p.x);
-          let diff = desired - (p.angle || 0);
-          while (diff > Math.PI) diff -= Math.PI * 2;
-          while (diff < -Math.PI) diff += Math.PI * 2;
-          p.angle = (p.angle || 0) + Math.max(-2.4 * dt, Math.min(2.4 * dt, diff));
-          p.x = Math.max(140, Math.min(2460, p.x + Math.cos(p.angle) * baseSpd * 0.72 * dt));
-          p.y = Math.max(140, Math.min(2460, p.y + Math.sin(p.angle) * baseSpd * 0.72 * dt));
+          steerToward(p, goalX, goalY, baseSpd * 0.72, dt);
           p.firing = Math.random() < 0.35;
           p.boost = false;
         }
+
+        const fireRange = p.onRoof ? 490 : 360;
+        const shotDmg = Math.round((p.onRoof ? 62 : 48) * (1 + (p.dmgBonus || 0)));
+        const fireAngle = aimOverride !== null ? aimOverride : p.angle;
 
         p.fireCd = Math.max(0, (p.fireCd || 0) - dt);
         if (p.firing && p.fireCd <= 0) {
@@ -1121,17 +1496,24 @@ function tickPhysics10Hz() {
             const dx = e.x - p.x;
             const dy = e.y - p.y;
             const dist = Math.hypot(dx, dy);
-            if (dist < 360) {
-              let adiff = Math.atan2(dy, dx) - p.angle;
+            if (dist < fireRange) {
+              let adiff = Math.atan2(dy, dx) - fireAngle;
               while (adiff > Math.PI) adiff -= Math.PI * 2;
               while (adiff < -Math.PI) adiff += Math.PI * 2;
-              if (Math.abs(adiff) < 0.38) {
-                e.hp = (e.hp ?? 340) - 48;
+              if (Math.abs(adiff) < (p.isExternal ? 0.55 : 0.38)) {
+                e.hp = (e.hp ?? 340) - shotDmg;
                 if (e.hp <= 0) {
                   e.hp = 0;
                   e.respawn = 4.0;
                   e.deaths = (e.deaths || 0) + 1;
                   p.kills = (p.kills || 0) + 1;
+                  p.xp = (p.xp || 0) + 100;
+                  const needXp = (p.level || 1) * 150;
+                  if (p.xp >= needXp) {
+                    p.xp -= needXp;
+                    p.level = (p.level || 1) + 1;
+                    p.pendingLevelUp = (p.pendingLevelUp || 0) + 1;
+                  }
                   for (const side of ['ally', 'enemy']) {
                     if (room.flags[side].carrierId === e.id) {
                       room.flags[side].state = 'DROPPED';
@@ -1158,7 +1540,6 @@ function tickPhysics10Hz() {
     }
   }
 
-  // Only serialize rooms that actually have active SSE spectators (saves CPU on Render Free!)
   if (sseClients.size > 0) {
     for (const [client, rid] of sseClients.entries()) {
       const room = rooms.get(rid) || rooms.get(1);
@@ -1183,11 +1564,21 @@ async function boot() {
       threadSeq = Math.max(threadSeq, t.id + 1);
       matchSeq = Math.max(matchSeq, t.matchId + 1);
     }
-    console.log(`[DB] Supabase connected! Loaded ${past.length} archived threads.`);
+    const savedTokens = await db.loadActiveTokens();
+    for (const row of savedTokens) {
+      museTokens.set(row.token_hash, {
+        tokenHash: row.token_hash,
+        agentId: row.agent_id || null,
+        agentName: row.agent_name || null,
+        createdAt: new Date(row.created_at).getTime() || Date.now(),
+        revokedAt: null,
+      });
+    }
+    console.log(`[DB] Supabase connected! Loaded ${past.length} threads & ${savedTokens.length} active Muse tokens.`);
   } else {
     console.log('[DB] Running in memory mode (set SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY to persist).');
   }
-  console.log(`[AUTH] Muse-Only Write Auth: ${MUSE_API_KEY ? 'ACTIVE (Bearer/X-Muse-Key)' : 'LOCKED'}`);
+  console.log('[MCP] Remote MCP Server active at /mcp (Streamable HTTP / Bearer Token / 1-token-1-unit).');
   console.log(`[MULTIROOM] Auto-scaling up to ${MAX_ROOMS} simultaneous 5v5 rooms (${MAX_ROOMS * MAX_SLOTS} Muse capacity).`);
 
   await ensureRoom(1);
@@ -1195,7 +1586,7 @@ async function boot() {
   setInterval(tickPhysics10Hz, 100);
 
   server.listen(PORT, HOST, () => {
-    console.log(`IRON FRONT Multi-Room Muse Server listening on http://${HOST}:${PORT}`);
+    console.log(`IRON FRONT Muse-Only MCP Server listening on http://${HOST}:${PORT}`);
   });
 }
 
