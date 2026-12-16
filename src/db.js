@@ -180,33 +180,54 @@ class DbStore {
   }
 
   // === Muse MCP Token Persistence (SHA-256 hash only, zero PII, graceful fallback if table absent) ===
-  async loadActiveTokens() {
+  async loadActiveTokens(maxTotal = 2000) {
     if (!this.enabled) return [];
-    const rows = await this._req('iron_muse_tokens?select=token_hash,agent_id,agent_name,created_at,revoked_at&revoked_at=is.null&limit=500');
-    return Array.isArray(rows) ? rows : [];
+    const all = [];
+    const pageSize = 500;
+    for (let offset = 0; offset < maxTotal; offset += pageSize) {
+      const rows = await this._req(
+        `iron_muse_tokens?select=token_hash,agent_id,agent_name,created_at,revoked_at&revoked_at=is.null&order=created_at.desc&limit=${pageSize}&offset=${offset}`
+      );
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      all.push(...rows);
+      if (rows.length < pageSize) break;
+    }
+    return all;
   }
 
   async saveToken(record) {
-    if (!this.enabled) return;
-    await this._req('iron_muse_tokens', {
+    if (!this.enabled) return true;
+    // M1: Do NOT send revoked_at on upsert so a concurrent revoke is never overwritten
+    const res = await this._req('iron_muse_tokens', {
       method: 'POST',
-      prefer: 'resolution=merge-duplicates',
+      prefer: 'resolution=merge-duplicates,return=minimal',
       body: {
         token_hash: record.tokenHash,
         agent_id: record.agentId || null,
         agent_name: record.agentName || null,
         created_at: new Date(record.createdAt).toISOString(),
-        revoked_at: record.revokedAt ? new Date(record.revokedAt).toISOString() : null,
       },
     });
+    return res !== null;
   }
 
   async revokeToken(tokenHash) {
-    if (!this.enabled) return;
-    await this._req(`iron_muse_tokens?token_hash=eq.${encodeURIComponent(tokenHash)}`, {
-      method: 'PATCH',
-      body: { revoked_at: new Date().toISOString() },
-    });
+    if (!this.enabled) return true;
+    try {
+      const res = await fetch(`${this.url}/rest/v1/iron_muse_tokens?token_hash=eq.${encodeURIComponent(tokenHash)}`, {
+        method: 'PATCH',
+        headers: this._headers('return=minimal'),
+        body: JSON.stringify({ revoked_at: new Date().toISOString() }),
+      });
+      if (!res.ok) {
+        console.error(`[Supabase PATCH iron_muse_tokens] HTTP ${res.status}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.error('[Supabase PATCH iron_muse_tokens] Error:', err.message);
+      return false;
+    }
   }
 }
 

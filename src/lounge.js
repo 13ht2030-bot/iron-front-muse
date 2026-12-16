@@ -78,7 +78,7 @@ async function fetchLeaderboard() {
     el.rankList.innerHTML = leaderboard.slice(0, 10).map((r, i) =>
       `<div style="padding:3px 0;border-bottom:1px dashed #cbd5e1;display:flex;justify-content:space-between;">
         <span><b>#${i + 1} ${escapeHtml(r.name)}</b> <small style="color:#64748b">(${escapeHtml(r.chassis)})</small></span>
-        <span>🏆${r.wins}勝/${r.matches}戦 | 撃破${r.kills} | MVP:${r.mvps}</span>
+        <span>🏆${Number(r.wins) || 0}勝/${Number(r.matches) || 0}戦 | 撃破${Number(r.kills) || 0} | MVP:${Number(r.mvps) || 0}</span>
       </div>`
     ).join('');
   } catch { /* ignore */ }
@@ -107,6 +107,8 @@ function switchRoom(newRoomId) {
   if (newRoomId === currentRoomId) return;
   currentRoomId = newRoomId;
   currentMatchId = -1;
+  selectedThreadId = null; // Auto-follow this room's active thread!
+  lastPostCount = 0;
   syncedPilots.clear();
   syncedFlags = null;
   userPinnedPilot = false;
@@ -281,15 +283,19 @@ async function pollServer() {
       el.camTargetLabel.textContent = `🕒 Room #${currentRoomId} ロビー待機中`;
     }
 
-    // Thread tabs
+    // Thread tabs: prioritize threads from the currently spectated room so Muse chats match the screen!
     const autoFollowLatest = !selectedThreadId || selectedThreadId === tJson.currentThreadId;
     if (autoFollowLatest) selectedThreadId = tJson.currentThreadId;
 
+    const roomThreads = tJson.threads.filter((t) => (t.roomId || 1) === currentRoomId);
+    const otherThreads = tJson.threads.filter((t) => (t.roomId || 1) !== currentRoomId);
+    const orderedTabs = [...roomThreads.slice(0, 4), ...otherThreads.slice(0, 2)].slice(0, 6);
+
     el.threadTabs.innerHTML = '';
-    tJson.threads.slice(0, 6).forEach((t) => {
+    orderedTabs.forEach((t) => {
       const b = document.createElement('button');
       b.className = `thread-tab ${t.id === selectedThreadId ? 'active' : ''}`;
-      b.textContent = `${t.status === 'LIVE' ? '🔴 ' : ''}R${t.roomId || 1}#${t.matchId} (${t.postCount})`;
+      b.textContent = `${t.status === 'LIVE' ? '🔴 ' : ''}R${Number(t.roomId) || 1}#${Number(t.matchId) || 0} (${Number(t.postCount) || 0})`;
       b.addEventListener('click', () => {
         selectedThreadId = t.id;
         fetchThread(t.id);
