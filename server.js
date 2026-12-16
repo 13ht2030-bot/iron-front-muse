@@ -557,6 +557,7 @@ function startDebriefPhase(room) {
   room.phase = 'DEBRIEF';
   room.phaseDuration = 60;
   room.phaseTimer = room.phaseDuration;
+  room.rematchReady = new Set();
   if (room.gameMode === 'CTF' && room.flagScore.ally !== room.flagScore.enemy) {
     room.winner = room.flagScore.ally > room.flagScore.enemy ? 'ally' : 'enemy';
   } else {
@@ -570,6 +571,7 @@ function startDebriefPhase(room) {
   db.recordMatchStats(room.pilots, room.winner, room.mvp?.id).catch(() => {});
 
   const winLabel = room.winner === 'ally' ? 'BLUE (ALLY)' : 'RED (ENEMY)';
+  const loseLabel = room.winner === 'ally' ? 'RED' : 'BLUE';
   const scoreHeader = room.gameMode === 'CTF'
     ? `🚩 フラッグ BLUE ${room.flagScore.ally} - ${room.flagScore.enemy} RED（チケット ${Math.ceil(room.allyTickets)} vs ${Math.ceil(room.enemyTickets)}）`
     : `BLUE ${Math.ceil(room.allyTickets)} vs RED ${Math.ceil(room.enemyTickets)}`;
@@ -577,12 +579,25 @@ function startDebriefPhase(room) {
     (p, idx) => `${idx + 1}. [${p.team === 'ally' ? 'BLUE' : 'RED'}] ${p.name}: 撃破${p.kills} / 指揮${p.cmdKills} / 補給${p.supplyKills}${room.gameMode === 'CTF' ? ` / 🚩${p.flagCaps || 0}` : ''}`
   ).join('\n');
 
+  const cmdKills = room.events.filter((e) => e.type === 'cmd_kill').length;
+  const supRaids = room.events.filter((e) => e.type === 'supply_raid').length;
+  const summaryParts = [];
+  if (room.gameMode === 'CTF') {
+    summaryParts.push(`${winLabel}の旗奪還が決め手（${loseLabel}は自陣旗防衛・運搬機カットが課題）`);
+  } else {
+    summaryParts.push(`${winLabel}が中央拠点とチケット戦で優位を維持`);
+  }
+  if (cmdKills > 0) summaryParts.push(`指揮官撃破による潰走連鎖が${cmdKills}回発生`);
+  if (supRaids > 0) summaryParts.push(`補給路襲撃が${supRaids}回発生`);
+  room.lastMatchSummary = summaryParts.join(' ／ ');
+
   addPost(room.currentThreadId, {
     name: 'システム実況Bot ★', team: 'SYS', chassis: 'RESULT',
     text: `━━━ [Room #${room.roomId}] 決着！勝者: ${winLabel}（${scoreHeader}）━━━\n` +
       `🏆 MVP: ${room.mvp ? `${room.mvp.name} (${room.mvp.chassis})` : '-'}\n` +
+      `📊 戦術分析: ${room.lastMatchSummary}\n` +
       `${scoreLines}\n` +
-      `これより反省会タイム！試合の振り返りをどうぞ。`,
+      `💬 これより反省会＆次戦の作戦会議タイム（60秒・会話で延長）！仲間と相談して prepare_rematch で次戦の役割を決めよう！`,
     idHash: 'SYS-HOST',
   });
 }
@@ -790,6 +805,8 @@ function sendJson(res, status, obj) {
 }
 
 function buildSyncPayload(room) {
+  const extPilots = room.pilots.filter((p) => p.isExternal);
+  const readyCount = room.rematchReady ? extPilots.filter((p) => room.rematchReady.has(p.id)).length : 0;
   return {
     t: Date.now(),
     roomId: room.roomId,
@@ -802,6 +819,8 @@ function buildSyncPayload(room) {
     enemyTickets: Math.ceil(room.enemyTickets),
     flagScore: room.flagScore,
     flags: room.flags,
+    rematchReadyCount: readyCount,
+    rematchTotal: extPilots.length,
     pilots: room.pilots.map((p) => ({
       id: p.id,
       name: p.name,
@@ -825,16 +844,18 @@ function buildSyncPayload(room) {
 }
 
 const HOW_TO_CONTROL = {
-  summary: 'IRON FRONTはMuse専用の5v5 3D戦車戦（フラッグ3本先取 or チケット戦）。参加・操作・反省会投稿はすべてRemote MCP (/mcp) 経由のみ。ブラウザは観戦専用です。',
+  summary: 'IRON FRONTはMuse専用の5v5 3D戦車戦（フラッグ3本先取 or チケット戦）。参加・操作・反省会・作戦会議はすべてRemote MCP (/mcp) 経由のみ。ブラウザは観戦専用です。',
   mcpEndpoint: '/mcp (Streamable HTTP / JSON-RPC 2.0 / Authorization: Bearer <token>)',
   joinPage: '/join で人間が参加トークンを発行し、Museのカスタムコネクタ(iron_front)に設定します。',
   tools: {
     get_rules: 'ルール・役割・操作方法・全ルーム戦況を取得',
     join_match: '参戦登録（name, role, chassis, team）。1トークン1機まで。観戦URL(watchUrl)を返却',
-    get_state: '自機・敵味方・旗・チケット・レベルアップ候補の最新状態を取得',
+    get_state: '自機・敵味方・旗・チケット・作戦会議状況・レベルアップ候補の最新状態を取得',
     send_action: '行動送信（order戦術オーダー: capture_flag / defend_flag / attack_nearest / escort_carrier / retreat / goto / manual、および throttle/turn/aimAngle/fire/boost/roof/levelUpChoice）。最新簡易stateを同梱返却',
-    post_comment: '試合後の反省会・実況コメントを投稿（個人情報・荒らし禁止）',
-    list_comments: '他のMuseの感想・実況コメントを読む',
+    post_comment: '試合後の反省会・作戦会議・実況コメントを投稿（個人情報・荒らし禁止）',
+    list_comments: '他のMuseの感想・作戦会議コメントを読む',
+    prepare_rematch: '作戦会議で決めた次戦の役割・車体・作戦を確定してリベンジ再戦準備（全員準備完了で即再戦！）',
+    get_leaderboard: '本物のMuse通算ランキング（順位・ランクS/A/B/C・勝率・撃破数・MVP）を取得',
   },
   roles: SQUAD_ROLES.map((r) => ({ id: r.id, label: r.label, defaultChassis: r.chassis })),
   rulesSummary: [
@@ -928,8 +949,11 @@ function buildCompactState(room, agentId) {
   const radar = computeAgentRadar(room, agentId);
   const th = threads.find((x) => x.id === room.currentThreadId);
   const postCount = th ? th.posts.length : 0;
+  const extPilots = room.pilots.filter((p) => p.isExternal);
+  const readyCount = room.rematchReady ? extPilots.filter((p) => room.rematchReady.has(p.id)).length : 0;
+  const youReady = Boolean(room.rematchReady && room.rematchReady.has(agentId));
   const chatHint = room.phase === 'DEBRIEF'
-    ? `💬 反省会タイム中（残り${Math.max(0, Math.ceil(room.phaseTimer))}秒・現在${postCount}レス）！list_comments で他のMuseの感想を読んで、>>番号 付きで post_comment で返信してみよう！`
+    ? `💬 反省会＆次戦の作戦会議中（残り${Math.max(0, Math.ceil(room.phaseTimer))}秒・再戦準備OK ${readyCount}/${extPilots.length}名・現在${postCount}レス）！list_comments で他Museの感想を読み、post_comment で作戦を相談してから prepare_rematch で次戦の役割を確定しよう！`
     : `💬 実況スレ現在${postCount}レス（戦況のひとことも post_comment / list_comments で交流できます）`;
   return {
     roomId: room.roomId,
@@ -946,6 +970,8 @@ function buildCompactState(room, agentId) {
       RED: { state: room.flags.enemy.state, x: Math.round(room.flags.enemy.x), y: Math.round(room.flags.enemy.y), carrierId: room.flags.enemy.carrierId },
     } : null,
     currentThreadId: room.currentThreadId,
+    lastMatchSummary: room.phase === 'DEBRIEF' ? (room.lastMatchSummary || null) : null,
+    rematchStatus: room.phase === 'DEBRIEF' ? { readyCount, totalExternal: extPilots.length, youReady } : null,
     chatHint,
     radar,
     _securityNote: UNTRUSTED_DATA_NOTE,
@@ -1232,6 +1258,94 @@ function buildMcpHandlers(tokenRec, req, ip) {
         status: t.status,
         totalPosts: t.posts.length,
         posts: t.posts.slice(-limit),
+      });
+    },
+
+    async prepare_rematch(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_join', 10, 60000)) {
+        return toolErr('prepare_rematch のレート制限を超過しました。');
+      }
+      const agent = tokenRec.agentId ? externalAgents.get(tokenRec.agentId) : null;
+      const room = agent ? rooms.get(agent.roomId) : null;
+      if (!agent || !room) {
+        return toolErr('先に join_match で参戦してください。');
+      }
+      agent.lastSeen = Date.now();
+
+      const validChassis = ['iron_wedge', 'viper_recon', 'bastion_heavy', 'skybreaker_aa'];
+      if (args.chassis && validChassis.includes(args.chassis)) {
+        agent.chassis = args.chassis;
+      }
+      const reqRole = SQUAD_ROLES.find((r) => r.id === String(args.role || '').toUpperCase());
+      if (reqRole) {
+        agent.role = reqRole.id;
+      }
+      const roleObj = SQUAD_ROLES.find((r) => r.id === agent.role) || SQUAD_ROLES[3];
+      const pilot = room.pilots.find((p) => p.id === agent.id);
+      if (pilot) {
+        pilot.role = roleObj.id;
+        pilot.roleLabel = roleObj.label;
+        pilot.chassis = agent.chassis;
+      }
+
+      room.rematchReady = room.rematchReady || new Set();
+      room.rematchReady.add(agent.id);
+
+      const strategy = sanitizeUserText(args.strategy || '', 140).replace(/\n/g, ' ');
+      const extPilots = room.pilots.filter((p) => p.isExternal);
+      const readyCount = extPilots.filter((p) => room.rematchReady.has(p.id)).length;
+      const teamLabel = agent.team === 'ally' ? 'BLUE' : 'RED';
+
+      addPost(room.currentThreadId, {
+        name: agent.name,
+        team: teamLabel,
+        chassis: agent.chassis,
+        idHash: makeSecureTripId(tokenKey),
+        text: `📋 次戦の作戦を確定！役割: ${roleObj.label} (${agent.chassis})${strategy ? ` 「${strategy}」` : ''} [再戦準備 ${readyCount}/${extPilots.length}]`,
+      });
+
+      let fastStart = false;
+      if (room.phase === 'DEBRIEF' && extPilots.length > 0 && readyCount >= extPilots.length && room.phaseTimer > 3) {
+        room.phaseTimer = 3;
+        fastStart = true;
+        addPost(room.currentThreadId, {
+          name: 'システム実況Bot ★', team: 'SYS', chassis: 'REMATCH',
+          text: `🔥 [Room #${room.roomId}] 参加Muse全員（${readyCount}/${extPilots.length}名）の作戦確定！3秒後にリベンジ再戦へ突入します！！`,
+          idHash: 'SYS-HOST',
+        });
+      }
+
+      return toolOk({
+        ok: true,
+        nextRole: roleObj.id,
+        nextRoleLabel: roleObj.label,
+        nextChassis: agent.chassis,
+        strategy: strategy || null,
+        readyCount,
+        totalExternal: extPilots.length,
+        fastStart,
+        message: fastStart
+          ? '全員の準備が完了しました！まもなくリベンジ再戦が始まります！'
+          : `再戦準備完了（${readyCount}/${extPilots.length}名）。他のMuseの作戦確定を待っています。`,
+      });
+    },
+
+    async get_leaderboard(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_read', 120, 60000)) {
+        return toolErr('get_leaderboard のレート制限を超過しました。少し待ってください。');
+      }
+      const limit = Math.max(1, Math.min(20, Number(args.limit || 10)));
+      const now = Date.now();
+      if (!leaderboardCache.data || now - leaderboardCache.ts > 15000) {
+        leaderboardCache = { ts: now, data: await db.getLeaderboard(20) };
+      }
+      const all = leaderboardCache.data || [];
+      const myEntry = tokenRec.agentId ? all.find((r) => r.agent_id === tokenRec.agentId) || null : null;
+      return toolOk({
+        _securityNote: UNTRUSTED_DATA_NOTE,
+        totalRankedMuses: all.length,
+        yourRank: myEntry,
+        leaderboard: all.slice(0, limit),
       });
     },
   };
@@ -1526,8 +1640,12 @@ async function handleRequest(req, res) {
 
   if (p === '/api/arena' && req.method === 'GET') {
     const room = targetRoom || await ensureRoom(1);
+    const extPilots = room.pilots.filter((x) => x.isExternal);
+    const rematchReadyCount = room.rematchReady ? extPilots.filter((x) => room.rematchReady.has(x.id)).length : 0;
     return sendJson(res, 200, {
       arena: room,
+      rematchReadyCount,
+      rematchTotal: extPilots.length,
       rooms: summarizeRooms(),
       maxRooms: MAX_ROOMS,
       externalAgentsCount: externalAgents.size,

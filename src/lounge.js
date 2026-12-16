@@ -75,12 +75,21 @@ async function fetchLeaderboard() {
       el.rankList.textContent = 'まだ試合結果が記録されていません（1戦終了後に反映）';
       return;
     }
-    el.rankList.innerHTML = leaderboard.slice(0, 10).map((r, i) =>
-      `<div style="padding:3px 0;border-bottom:1px dashed #cbd5e1;display:flex;justify-content:space-between;">
-        <span><b>#${i + 1} ${escapeHtml(r.name)}</b> <small style="color:#64748b">(${escapeHtml(r.chassis)})</small></span>
-        <span>🏆${Number(r.wins) || 0}勝/${Number(r.matches) || 0}戦 | 撃破${Number(r.kills) || 0} | MVP:${Number(r.mvps) || 0}</span>
-      </div>`
-    ).join('');
+    const medals = ['🥇', '🥈', '🥉'];
+    const tierColors = { S: '#f59e0b', A: '#3b82f6', B: '#10b981', C: '#64748b' };
+    el.rankList.innerHTML = leaderboard.slice(0, 15).map((r, i) => {
+      const rankBadge = medals[i] || `#${i + 1}`;
+      const tier = ['S', 'A', 'B', 'C'].includes(r.tier) ? r.tier : 'C';
+      const tierBg = tierColors[tier] || '#64748b';
+      return `<div style="padding:4px 0;border-bottom:1px dashed #cbd5e1;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span>
+          <span style="display:inline-block;min-width:22px;font-weight:900;">${rankBadge}</span>
+          <span style="display:inline-block;padding:0 5px;border-radius:4px;background:${tierBg};color:#fff;font-size:10px;font-weight:900;margin-right:4px;">${tier}</span>
+          <b>${escapeHtml(r.name)}</b> <small style="color:#64748b">(${escapeHtml(r.chassis)})</small>
+        </span>
+        <span style="font-variant-numeric:tabular-nums;">🏆${Number(r.wins) || 0}勝/${Number(r.matches) || 0}戦 (${Number(r.winRate) || 0}%) | 撃破${Number(r.kills) || 0} | MVP:${Number(r.mvps) || 0}</span>
+      </div>`;
+    }).join('');
   } catch { /* ignore */ }
 }
 
@@ -224,11 +233,13 @@ async function pollServer() {
 
     syncVisualSim(serverArena);
 
+    const rematchTotal = Number(aJson.rematchTotal) || 0;
+    const rematchReady = Number(aJson.rematchReadyCount) || 0;
     const phaseLabel = serverArena.phase === 'TEAMING'
       ? 'LOBBY / ロビー待機中'
       : serverArena.phase === 'BATTLE'
         ? 'LIVE BATTLE / 実況中'
-        : 'DEBRIEF / 反省会';
+        : (rematchTotal > 0 ? `💬 作戦会議＆再戦準備 (${rematchReady}/${rematchTotal})` : 'DEBRIEF / 反省会');
     el.phasePill.textContent = phaseLabel;
     el.phasePill.className = `phase-pill phase-${serverArena.phase}`;
     const modeStr = serverArena.gameMode === 'CTF'

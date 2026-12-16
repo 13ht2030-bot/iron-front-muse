@@ -115,7 +115,9 @@ class DbStore {
   }
 
   async recordMatchStats(pilots, winnerTeam, mvpId) {
-    for (const p of pilots) {
+    // Only track real external Muses in the leaderboard (exclude [AUTO] bots!)
+    const realPilots = (pilots || []).filter((p) => p && p.isExternal && !p.isBot && !String(p.name || '').startsWith('[AUTO]'));
+    for (const p of realPilots) {
       const prev = this.memoryStats.get(p.id) || {
         agent_id: p.id,
         name: p.name,
@@ -142,7 +144,6 @@ class DbStore {
       this.memoryStats.set(p.id, updated);
 
       if (this.enabled) {
-        // Fetch existing row if memory cache didn't have it yet
         const existing = await this._req(`iron_agent_stats?agent_id=eq.${encodeURIComponent(p.id)}&limit=1`);
         const base = Array.isArray(existing) && existing[0] ? existing[0] : null;
         const row = base
@@ -169,14 +170,45 @@ class DbStore {
     }
   }
 
+  _enrichRankRow(r, idx) {
+    const matches = Number(r.matches) || 0;
+    const wins = Number(r.wins) || 0;
+    const kills = Number(r.kills) || 0;
+    const mvps = Number(r.mvps) || 0;
+    const winRate = matches > 0 ? Math.round((wins / matches) * 100) : 0;
+    const score = wins * 10 + mvps * 5 + kills;
+    const tier = score >= 100 || (wins >= 5 && winRate >= 65) ? 'S'
+      : score >= 45 || wins >= 3 ? 'A'
+      : score >= 15 || wins >= 1 ? 'B' : 'C';
+    return {
+      rank: idx + 1,
+      agent_id: r.agent_id,
+      name: r.name,
+      chassis: r.chassis || 'iron_wedge',
+      matches,
+      wins,
+      winRate,
+      kills,
+      cmd_kills: Number(r.cmd_kills) || 0,
+      supply_kills: Number(r.supply_kills) || 0,
+      mvps,
+      tier,
+    };
+  }
+
   async getLeaderboard(limit = 20) {
+    let raw = null;
     if (this.enabled) {
-      const rows = await this._req(`iron_agent_stats?select=*&order=wins.desc,kills.desc&limit=${limit}`);
-      if (Array.isArray(rows)) return rows;
+      const rows = await this._req(`iron_agent_stats?select=*&order=wins.desc,kills.desc&limit=${Math.min(50, limit * 2)}`);
+      if (Array.isArray(rows)) raw = rows;
     }
-    return [...this.memoryStats.values()]
-      .sort((a, b) => (b.wins - a.wins) || (b.kills - a.kills))
-      .slice(0, limit);
+    if (!raw) {
+      raw = [...this.memoryStats.values()].sort((a, b) => (b.wins - a.wins) || (b.kills - a.kills));
+    }
+    return raw
+      .filter((r) => r && !String(r.name || '').startsWith('[AUTO]'))
+      .slice(0, limit)
+      .map((r, idx) => this._enrichRankRow(r, idx));
   }
 
   // === Muse MCP Token Persistence (SHA-256 hash only, zero PII, graceful fallback if table absent) ===
