@@ -18,8 +18,15 @@
     @media (max-width: 900px) {
       html, body { height: auto; min-height: 100dvh; overflow-y: auto; -webkit-overflow-scrolling: touch; }
       .layout { grid-template-columns: 1fr; grid-template-rows: auto auto; height: auto; min-height: 100dvh; }
-      .arena-pane { height: 54dvh; min-height: 310px; border-right: none; border-bottom: 2px solid #263447; }
-      .bbs-pane { height: auto; min-height: 56dvh; overflow: visible; }
+      .arena-pane { height: auto; border-right: none; border-bottom: 2px solid #263447; }
+      .arena-topbar { padding: 5px 8px; gap: 5px; font-size: 11px; }
+      .topbar-actions { gap: 4px; }
+      .tbtn { font-size: 10px; padding: 3px 7px; }
+      .canvas-wrap { flex: none; height: 48dvh; min-height: 300px; }
+      .spec-overlay { top: 6px; left: 6px; right: 6px; gap: 4px; }
+      .score-pill { font-size: 10px; padding: 3px 7px; }
+      .cam-label { font-size: 10px; padding: 3px 7px; max-width: 44%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .bbs-pane { height: auto; min-height: 52dvh; overflow: visible; }
       .bbs-posts { max-height: 55dvh; }
     }
 
@@ -41,21 +48,21 @@
     .phase-BATTLE { background: rgba(239, 68, 68, 0.25); border: 1px solid #f87171; color: #fecaca; }
     .phase-DEBRIEF { background: rgba(56, 189, 248, 0.24); border: 1px solid #38bdf8; color: #bae6fd; }
 
-    .topbar-actions { display: flex; gap: 6px; align-items: center; }
+    .topbar-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     .tbtn {
       cursor: pointer; border: 1px solid rgba(148,163,184,0.35); background: rgba(255,255,255,0.08);
       color: #e2e8f0; font-size: 11px; font-weight: 700; padding: 4px 9px; border-radius: 6px;
-      text-decoration: none;
+      text-decoration: none; white-space: nowrap;
     }
     .tbtn:hover { background: rgba(56,189,248,0.22); border-color: #38bdf8; }
     .tbtn.gold { background: rgba(250,204,21,0.18); border-color: #facc15; color: #fef08a; }
 
-    .canvas-wrap { position: relative; flex: 1; min-height: 0; background: #09101a; }
+    .canvas-wrap { position: relative; flex: 1; min-height: 300px; background: #09101a; overflow: hidden; }
     #specCanvas { display: block; width: 100%; height: 100%; }
     #specLabelCanvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
 
     .spec-overlay {
-      position: absolute; top: 8px; left: 8px; right: 8px; pointer-events: none;
+      position: absolute; top: 8px; left: 8px; right: 8px; pointer-events: none; z-index: 3;
       display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
     }
     .score-pill {

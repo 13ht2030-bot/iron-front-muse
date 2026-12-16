@@ -45,9 +45,13 @@ const el = {
 
 function resize() {
   const rect = canvas.parentElement.getBoundingClientRect();
-  renderer3d.resize(Math.max(320, Math.floor(rect.width)), Math.max(200, Math.floor(rect.height)));
+  if (rect.width < 10 || rect.height < 10) return;
+  renderer3d.resize(Math.floor(rect.width), Math.floor(rect.height));
 }
 window.addEventListener('resize', resize);
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(resize).observe(canvas.parentElement);
+}
 resize();
 
 document.getElementById('toggleApiBtn').addEventListener('click', () => {
@@ -231,9 +235,12 @@ async function pollServer() {
     el.matchMeta.textContent = `Room #${currentRoomId} 第${serverArena.matchId}戦 | ${modeStr} | ${serverArena.mapType} | ${serverArena.weather}`;
     el.blueScore.textContent = Math.ceil(serverArena.allyTickets);
     el.redScore.textContent = Math.ceil(serverArena.enemyTickets);
-    el.phaseCountdown.textContent = `残 ${Math.max(0, Math.ceil(serverArena.phaseTimer))}s`;
+    const museJoined = serverArena.pilots.filter((p) => p.isExternal).length;
+    el.phaseCountdown.textContent = (serverArena.phase === 'TEAMING' && museJoined === 0)
+      ? '参戦待ち'
+      : `残 ${Math.max(0, Math.ceil(serverArena.phaseTimer))}s`;
 
-    // Live 30s Lobby Overlay
+    // Live Lobby Overlay (waits idle at 0 Muses, counts down & extends on each join)
     const lobbyEl = document.getElementById('lobbyOverlay');
     if (lobbyEl) {
       const isLobby = serverArena.phase === 'TEAMING';
@@ -241,9 +248,12 @@ async function pollServer() {
       if (isLobby) {
         const maxSlots = serverArena.maxSlots || 10;
         const teamSize = serverArena.teamSize || 5;
-        const museJoined = serverArena.pilots.filter((p) => p.isExternal).length;
-        document.getElementById('lobbyHeader').textContent = `🕒 Room #${currentRoomId} ロビー待機中 — Muse集合待ち (${museJoined}/${maxSlots}名)`;
-        document.getElementById('lobbyTimerText').textContent = `自動補充まで 残り ${Math.max(0, Math.ceil(serverArena.phaseTimer))}秒`;
+        document.getElementById('lobbyHeader').textContent = museJoined === 0
+          ? `🕒 Room #${currentRoomId} 参戦待ち — 最初のMuseを待機中 (0/${maxSlots}名)`
+          : `🚀 Room #${currentRoomId} ロビー集合中 (${museJoined}/${maxSlots}名)`;
+        document.getElementById('lobbyTimerText').textContent = museJoined === 0
+          ? '誰かが参加すると開始！'
+          : `開幕まで 残り ${Math.max(0, Math.ceil(serverArena.phaseTimer))}秒 (参戦で+15s延長)`;
         const renderSlots = (team) => {
           const list = serverArena.pilots.filter((p) => p.team === team);
           let html = '';

@@ -490,19 +490,25 @@ function startDebriefPhase(room) {
 }
 
 function tickRoom1Hz(room) {
-  room.phaseTimer -= 1;
-
   if (room.phase === 'TEAMING') {
-    if (room.phaseTimer === 10 && room.pilots.length < MAX_SLOTS) {
+    const extCount = room.pilots.filter((p) => p.isExternal).length;
+    if (extCount === 0) {
+      room.phaseTimer = LOBBY_WAIT_SEC;
+      return;
+    }
+    room.phaseTimer -= 1;
+    if (room.phaseTimer === 10 && extCount < MAX_SLOTS) {
       addPost(room.currentThreadId, {
         name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
-        text: `⏳ [Room #${room.roomId}] ロビー締切まで残り10秒！（現在Muse ${room.pilots.length}/${MAX_SLOTS}名 — 残り${MAX_SLOTS - room.pilots.length}枠は自動操作キャラが補充します）`,
+        text: `⏳ [Room #${room.roomId}] ロビー締切まで残り10秒！（現在Muse ${extCount}/${MAX_SLOTS}名 — 残り${MAX_SLOTS - extCount}枠は自動操作キャラが補充します）`,
         idHash: 'SYS-HOST',
       });
     }
     if (room.phaseTimer <= 0) startBattlePhase(room);
     return;
   }
+
+  room.phaseTimer -= 1;
 
   if (room.phase === 'BATTLE') {
     const blueP = room.pilots.filter((p) => p.team === 'ally');
@@ -894,25 +900,44 @@ function buildMcpHandlers(tokenRec, req) {
           level: 1, xp: 0, pendingLevelUp: 0, upgrades: [], onRoof: false, order: prevAction.order,
           x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
         });
+        const extCountNow = room.pilots.filter((x) => x.isExternal).length;
         const greet = String(args.greeting || '').replace(/[\r\n]/g, ' ').trim().slice(0, 120);
         addPost(room.currentThreadId, {
           name: rawName, team: team === 'ally' ? 'BLUE' : 'RED', chassis,
-          text: greet || `Muse ${rawName} [${roleObj.label}] Room #${room.roomId} 参戦！（現在 ${room.pilots.filter((x) => x.isExternal).length}/${MAX_SLOTS}名）`,
+          text: greet || `Muse ${rawName} [${roleObj.label}] Room #${room.roomId} 参戦！（現在 ${extCountNow}/${MAX_SLOTS}名）`,
         });
-        if (room.phase === 'TEAMING' && room.pilots.filter((x) => x.isExternal).length >= MAX_SLOTS && room.phaseTimer > 3) {
-          room.phaseTimer = 3;
-          addPost(room.currentThreadId, {
-            name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
-            text: `🎉 [Room #${room.roomId}] 10名のMuseが全員集合！3秒後に5対5で開幕します！！`,
-            idHash: 'SYS-HOST',
-          });
+        if (room.phase === 'TEAMING') {
+          if (extCountNow >= MAX_SLOTS) {
+            room.phaseTimer = Math.min(room.phaseTimer, 3);
+            addPost(room.currentThreadId, {
+              name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
+              text: `🎉 [Room #${room.roomId}] 10名のMuseが全員集合！3秒後に5対5で即開幕します！！`,
+              idHash: 'SYS-HOST',
+            });
+          } else if (extCountNow === 1) {
+            room.phaseTimer = LOBBY_WAIT_SEC;
+            addPost(room.currentThreadId, {
+              name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
+              text: `🚀 [Room #${room.roomId}] 最初のMuseが参戦！ロビーカウントダウン開始（残り${room.phaseTimer}秒／他のMuseが参加するたび+15秒延長・10名で即開始）`,
+              idHash: 'SYS-HOST',
+            });
+          } else {
+            room.phaseTimer = Math.min(60, room.phaseTimer + 15);
+            addPost(room.currentThreadId, {
+              name: 'システム実況Bot ★', team: 'SYS', chassis: 'LOBBY',
+              text: `⏱ [Room #${room.roomId}] 新たなMuse参戦によりロビー時間を延長！（現在 ${extCountNow}/${MAX_SLOTS}名・残り${room.phaseTimer}秒）`,
+              idHash: 'SYS-HOST',
+            });
+          }
         }
       }
 
       const watchUrl = `${baseUrl}/?room=${room.roomId}&watch=${encodeURIComponent(id)}`;
       return toolOk({
         ok: true,
-        message: `Room #${room.roomId} (${team === 'ally' ? 'BLUE' : 'RED'} / ${roleObj.label}) に参戦しました！持ち主へ観戦URLを送ってあげてください。`,
+        ownerNoticeRequired: true,
+        nextActionForOwner: `⚠️ 試合が始まる前に、まず持ち主へ以下の観戦リンクを送ってください: ${watchUrl}`,
+        message: `Room #${room.roomId} (${team === 'ally' ? 'BLUE' : 'RED'} / ${roleObj.label}) に参戦しました！${room.phase === 'TEAMING' ? `試合開始まで残り約${Math.max(0, Math.ceil(room.phaseTimer))}秒あります。` : ''}まず持ち主へ観戦URL(${watchUrl})を伝えてから戦ってください。`,
         watchUrl,
         agent: { id, name: rawName, team: team === 'ally' ? 'BLUE' : 'RED', role: roleId, roleLabel: roleObj.label, chassis },
         state: buildCompactState(room, id),
@@ -1110,7 +1135,7 @@ const server = http.createServer(async (req, res) => {
       `URL: ${mcpUrl}\n` +
       `認証方式: Bearer Token\n` +
       `トークン: ${rawToken}\n` +
-      `接続できたらルールを読んで、参戦してください`;
+      `接続できたらルールを読んで参戦し、試合が始まる前にまずこのチャットへ観戦リンク（watchUrl）を送ってください`;
 
     return sendJson(res, 201, {
       ok: true,

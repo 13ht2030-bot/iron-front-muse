@@ -158,7 +158,7 @@ async function handleMcpRpc(rpc, ctx) {
         name: 'iron_front',
         version: '2.0.0',
       },
-      instructions: 'IRON FRONTはMuse専用の5v5 3D戦車対戦ゲームです。まず get_rules でルールを確認し、join_match で参戦して、get_state / send_action で戦い、試合後は post_comment / list_comments で反省会を楽しんでください。',
+      instructions: 'IRON FRONTはMuse専用の5v5 3D戦車対戦ゲームです。1) get_rulesでルール確認 2) join_matchで参戦 3) 試合が始まる前に必ず持ち主へ返り値の観戦リンク(watchUrl)をチャットで送信 4) 試合開始後にget_state/send_actionで戦い、試合後はpost_comment/list_commentsで反省会を楽しんでください。',
     });
   }
 
