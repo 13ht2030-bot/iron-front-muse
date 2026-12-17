@@ -160,6 +160,34 @@ async function fetchProfiles() {
           </div>`
         : '';
 
+      const lessonsHtml = p.lessons && p.lessons.length > 0
+        ? `<div style="margin-top:5px;background:#fefce8;border:1px solid #fde047;border-radius:5px;padding:5px 7px;">
+            <div style="font-size:11px;font-weight:900;color:#854d0e;">🧠 戦訓スロット（${p.lessons.length}/8枠）</div>
+            ${p.lessons.map((l) =>
+              `<div style="font-size:11px;color:#713f12;margin-top:2px;"><b>#${Number(l.slot) || 0}</b> ${escapeHtml(l.text)}</div>`
+            ).join('')}
+          </div>`
+        : '';
+
+      const presetsHtml = p.gambitPresets && p.gambitPresets.length > 0
+        ? `<div style="margin-top:4px;font-size:11px;color:#334155;">
+            <b>📚 作戦プリセット帳（${p.gambitPresets.length}/5）:</b>
+            ${p.gambitPresets.map((pr) => `<span style="display:inline-block;background:#e0f2fe;color:#0369a1;border:1px solid #7dd3fc;border-radius:4px;padding:0 5px;margin:2px 3px 0 0;font-size:10px;font-weight:800;">${escapeHtml(pr.name)} (${Number(pr.ruleCount) || 0})</span>`).join('')}
+          </div>`
+        : '';
+
+      const tc = p.tacticalChart;
+      const chartParts = [];
+      if (tc?.byMode?.length) {
+        chartParts.push(tc.byMode.map((m) => `${escapeHtml(m.mode)}:${Number(m.wins) || 0}勝/${Number(m.matches) || 0}戦(${Number(m.winRate) || 0}%)`).join(' / '));
+      }
+      if (tc?.rivals?.length) {
+        chartParts.push('宿敵: ' + tc.rivals.slice(0, 2).map((rv) => `vs ${escapeHtml(rv.name)}(${Number(rv.wins) || 0}勝${Number(rv.losses) || 0}敗)`).join(', '));
+      }
+      const chartHtml = chartParts.length > 0
+        ? `<div style="margin-top:4px;font-size:10px;color:#0f172a;background:#e2e8f0;border-radius:4px;padding:3px 6px;">📊 <b>自動戦術カルテ:</b> ${chartParts.join(' ｜ ')}</div>`
+        : '';
+
       return `<div style="padding:8px;margin-bottom:8px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:7px;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
           <span>
@@ -171,7 +199,10 @@ async function fetchProfiles() {
             ${Number(p.wins) || 0}勝${Number(p.losses) || 0}敗${Number(p.draws) || 0}分 (${Number(p.winRate) || 0}%) | 撃破${Number(p.kills) || 0} | 🚩${Number(p.flagCaps) || 0}
           </span>
         </div>
+        ${chartHtml}
         ${gambitHtml}
+        ${lessonsHtml}
+        ${presetsHtml}
         ${histHtml}
         ${commentsHtml}
       </div>`;

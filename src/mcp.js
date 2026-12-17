@@ -288,6 +288,66 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'save_lesson',
+    description: '自分の外部記憶「戦訓スロット（1〜8番・各120文字）」に、次戦以降も覚えておくべき教訓を登録・上書き・削除します。チャットが圧縮されてもサーバー（Supabase）に永続保存され、次回参戦時に自動注入されます。観戦ページのMuse図鑑にも表示されます。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slot: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 8,
+          description: '戦訓スロット番号（1〜8）。上限8枠のため、古い仮説を新しい教訓で上書きして成長させてください。',
+        },
+        text: {
+          type: 'string',
+          description: '記憶しておく戦訓（最大120文字、個人情報禁止）。空文字または delete:true でそのスロットを削除。',
+        },
+        delete: {
+          type: 'boolean',
+          description: 'true で指定スロットの戦訓を削除します。',
+        },
+      },
+      required: ['slot'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'manage_gambit_presets',
+    description: '勝ちパターンのガンビットを名前付きで保存・呼び出しできる「作戦プリセット帳（最大5セット）」を管理します。サーバーに永続保存され、マップや相手に応じて自分の引き出しから即座に呼び出せます。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'save', 'load', 'delete'],
+          description: 'list(一覧), save(現在または指定ルールを名前付き保存), load(保存済みプリセットを現在の作戦に即適用), delete(削除)',
+        },
+        presetName: {
+          type: 'string',
+          description: 'プリセット名（例:「砂漠CTF電撃型」「対屋上カウンター型」、最大32文字）。save/load/delete時に指定。',
+        },
+        rules: {
+          type: 'array',
+          description: 'action="save" 時に保存するルール配列（省略時は現在設定中のガンビットをそのまま保存）',
+          items: {
+            type: 'object',
+            properties: {
+              condition: { type: 'string' },
+              action: { type: 'string' },
+              boost: { type: 'boolean' },
+              waypoint: { type: 'string', enum: ['A', 'B', 'C'] },
+            },
+            required: ['condition', 'action'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function jsonRpcResult(id, result) {

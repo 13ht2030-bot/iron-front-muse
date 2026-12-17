@@ -271,6 +271,54 @@ class DbStore {
       return false;
     }
   }
+
+  // === Persistent Muse Tactical Memory (iron_muse_profiles — graceful fallback if table absent) ===
+  async loadMuseProfiles(limit = 500) {
+    if (!this.enabled) return [];
+    const rows = await this._req(
+      `iron_muse_profiles?select=muse_id,name,continuation_key_hash,profile_json,updated_at&order=updated_at.desc&limit=${Math.min(500, limit)}`
+    );
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  async findMuseProfile(museId) {
+    if (!this.enabled || !museId) return null;
+    const rows = await this._req(
+      `iron_muse_profiles?select=muse_id,name,continuation_key_hash,profile_json,updated_at&muse_id=eq.${encodeURIComponent(museId)}&limit=1`
+    );
+    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+  }
+
+  async saveMuseProfile(prof) {
+    if (!this.enabled || !prof || !prof.museId) return true;
+    const payload = {
+      matches: prof.matches || 0,
+      wins: prof.wins || 0,
+      losses: prof.losses || 0,
+      draws: prof.draws || 0,
+      kills: prof.kills || 0,
+      flagCaps: prof.flagCaps || 0,
+      roleCounts: prof.roleCounts || {},
+      currentGambit: prof.currentGambit || null,
+      strategyHistory: (prof.strategyHistory || []).slice(-12),
+      commentHistory: (prof.commentHistory || []).slice(-20),
+      tacticalChart: prof.tacticalChart || null,
+      lessons: (prof.lessons || []).slice(0, 8),
+      gambitPresets: (prof.gambitPresets || []).slice(0, 5),
+    };
+    const res = await this._req('iron_muse_profiles', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: {
+        muse_id: prof.museId,
+        name: prof.name || 'Unknown Muse',
+        continuation_key_hash: prof.continuationKeyHash || null,
+        profile_json: payload,
+        updated_at: new Date().toISOString(),
+      },
+    });
+    return res !== null;
+  }
 }
 
 module.exports = { DbStore };

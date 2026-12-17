@@ -540,6 +540,10 @@ function initGambitStats(gambit) {
   }));
 }
 
+function makeEmptyTacticalChart() {
+  return { byMode: {}, byRole: {}, byGambit: {}, rivals: {} };
+}
+
 function getOrCreateProfile(museId, name, continuationKeyHash = null) {
   if (!museId) return null;
   let prof = museProfiles.get(museId);
@@ -559,14 +563,155 @@ function getOrCreateProfile(museId, name, continuationKeyHash = null) {
       currentGambit: null,
       strategyHistory: [],
       commentHistory: [],
+      tacticalChart: makeEmptyTacticalChart(),
+      lessons: [], // up to 8 slots: { slot: 1..8, text, updatedAt }
+      gambitPresets: [], // up to 5 named presets: { name, rules, savedAt }
       updatedAt: Date.now(),
     };
     museProfiles.set(museId, prof);
   }
+  if (!prof.tacticalChart) prof.tacticalChart = makeEmptyTacticalChart();
+  if (!Array.isArray(prof.lessons)) prof.lessons = [];
+  if (!Array.isArray(prof.gambitPresets)) prof.gambitPresets = [];
   if (continuationKeyHash && !prof.continuationKeyHash) prof.continuationKeyHash = continuationKeyHash;
   if (name) prof.name = name;
   prof.updatedAt = Date.now();
   return prof;
+}
+
+function hydrateProfileRow(row) {
+  if (!row || !row.muse_id) return null;
+  const pj = (row.profile_json && typeof row.profile_json === 'object') ? row.profile_json : {};
+  const prof = {
+    museId: row.muse_id,
+    agentId: row.muse_id,
+    continuationKeyHash: row.continuation_key_hash || null,
+    name: row.name || 'Unknown Muse',
+    matches: Number(pj.matches) || 0,
+    wins: Number(pj.wins) || 0,
+    losses: Number(pj.losses) || 0,
+    draws: Number(pj.draws) || 0,
+    kills: Number(pj.kills) || 0,
+    flagCaps: Number(pj.flagCaps) || 0,
+    roleCounts: (pj.roleCounts && typeof pj.roleCounts === 'object') ? pj.roleCounts : {},
+    currentGambit: pj.currentGambit || null,
+    strategyHistory: Array.isArray(pj.strategyHistory) ? pj.strategyHistory.slice(-12) : [],
+    commentHistory: Array.isArray(pj.commentHistory) ? pj.commentHistory.slice(-20) : [],
+    tacticalChart: (pj.tacticalChart && typeof pj.tacticalChart === 'object')
+      ? {
+          byMode: pj.tacticalChart.byMode || {},
+          byRole: pj.tacticalChart.byRole || {},
+          byGambit: pj.tacticalChart.byGambit || {},
+          rivals: pj.tacticalChart.rivals || {},
+        }
+      : makeEmptyTacticalChart(),
+    lessons: Array.isArray(pj.lessons) ? pj.lessons.slice(0, 8) : [],
+    gambitPresets: Array.isArray(pj.gambitPresets) ? pj.gambitPresets.slice(0, 5) : [],
+    updatedAt: new Date(row.updated_at).getTime() || Date.now(),
+  };
+  museProfiles.set(prof.museId, prof);
+  return prof;
+}
+
+function updateTacticalChart(prof, room, p, result, curGambitName, gStats) {
+  if (!prof) return;
+  if (!prof.tacticalChart) prof.tacticalChart = makeEmptyTacticalChart();
+  const tc = prof.tacticalChart;
+
+  // 1) By Game Mode (CTF / CONQUEST)
+  const mode = room.gameMode || 'CTF';
+  const mRec = tc.byMode[mode] || { matches: 0, wins: 0, losses: 0, draws: 0 };
+  mRec.matches++;
+  if (result === 'WIN') mRec.wins++;
+  else if (result === 'LOSS') mRec.losses++;
+  else mRec.draws++;
+  tc.byMode[mode] = mRec;
+
+  // 2) By Role
+  const role = p.role || 'ASSAULT';
+  const rRec = tc.byRole[role] || { matches: 0, wins: 0, kills: 0, flagCaps: 0 };
+  rRec.matches++;
+  if (result === 'WIN') rRec.wins++;
+  rRec.kills += p.kills || 0;
+  rRec.flagCaps += p.flagCaps || 0;
+  tc.byRole[role] = rRec;
+
+  // 3) By Gambit Strategy Name (cap 12 entries)
+  const gName = curGambitName || '標準自律';
+  const gRec = tc.byGambit[gName] || { matches: 0, wins: 0, losses: 0, kills: 0, flagCaps: 0, interrupts: 0 };
+  gRec.matches++;
+  if (result === 'WIN') gRec.wins++;
+  else if (result === 'LOSS') gRec.losses++;
+  gRec.kills += p.kills || 0;
+  gRec.flagCaps += p.flagCaps || 0;
+  gRec.interrupts += (gStats || []).reduce((sum, s) => sum + (Number(s.interrupts) || 0), 0);
+  tc.byGambit[gName] = gRec;
+  const gKeys = Object.keys(tc.byGambit);
+  if (gKeys.length > 12) delete tc.byGambit[gKeys[0]];
+
+  // 4) Rival Head-to-Head against other external Muses on opposing team (cap 12 entries)
+  for (const opp of room.pilots) {
+    if (!opp.isExternal || opp.team === p.team || opp.id === p.id) continue;
+    const rv = tc.rivals[opp.id] || { name: opp.name, matches: 0, wins: 0, losses: 0, lastResult: null, lastOpponentGambit: '' };
+    rv.name = opp.name;
+    rv.matches++;
+    if (result === 'WIN') rv.wins++;
+    else if (result === 'LOSS') rv.losses++;
+    rv.lastResult = result;
+    rv.lastOpponentGambit = opp.gambitName || '標準自律';
+    tc.rivals[opp.id] = rv;
+  }
+  const rvKeys = Object.keys(tc.rivals);
+  if (rvKeys.length > 12) delete tc.rivals[rvKeys[0]];
+}
+
+function buildTacticalMemoryBundle(prof) {
+  if (!prof) return null;
+  const tc = prof.tacticalChart || makeEmptyTacticalChart();
+  const modeSummary = Object.entries(tc.byMode || {}).map(([mode, v]) => ({
+    mode,
+    matches: v.matches,
+    wins: v.wins,
+    winRate: v.matches > 0 ? Math.round((v.wins / v.matches) * 100) : 0,
+  }));
+  const gambitSummary = Object.entries(tc.byGambit || {})
+    .map(([name, v]) => ({
+      name,
+      matches: v.matches,
+      wins: v.wins,
+      losses: v.losses,
+      winRate: v.matches > 0 ? Math.round((v.wins / v.matches) * 100) : 0,
+      kills: v.kills,
+      flagCaps: v.flagCaps,
+      interrupts: v.interrupts || 0,
+    }))
+    .sort((a, b) => b.matches - a.matches)
+    .slice(0, 6);
+  const rivalSummary = Object.entries(tc.rivals || {})
+    .map(([museId, v]) => ({
+      museId,
+      name: v.name,
+      matches: v.matches,
+      wins: v.wins,
+      losses: v.losses,
+      lastResult: v.lastResult,
+      lastOpponentGambit: v.lastOpponentGambit,
+    }))
+    .sort((a, b) => b.matches - a.matches)
+    .slice(0, 6);
+
+  return {
+    tacticalChart: { byMode: modeSummary, byGambit: gambitSummary, rivals: rivalSummary },
+    lessons: (prof.lessons || [])
+      .slice()
+      .sort((a, b) => a.slot - b.slot)
+      .map((l) => ({ slot: l.slot, text: l.text })),
+    gambitPresets: (prof.gambitPresets || []).map((pr) => ({
+      name: pr.name,
+      ruleCount: (pr.rules || []).length,
+      rules: (pr.rules || []).map((r) => r.label),
+    })),
+  };
 }
 
 function formatPublicProfile(prof) {
@@ -580,6 +725,7 @@ function formatPublicProfile(prof) {
   const favObj = SQUAD_ROLES.find((r) => r.id === favoriteRole);
   const score = prof.wins * 30 + prof.kills * 3 + prof.flagCaps * 15;
   const rank = score >= 120 ? 'S' : score >= 60 ? 'A' : score >= 20 ? 'B' : 'C';
+  const mem = buildTacticalMemoryBundle(prof);
   return {
     museId: prof.museId,
     agentId: prof.museId,
@@ -607,6 +753,9 @@ function formatPublicProfile(prof) {
           })),
         }
       : null,
+    tacticalChart: mem.tacticalChart,
+    lessons: mem.lessons,
+    gambitPresets: mem.gambitPresets,
     strategyHistory: (prof.strategyHistory || []).slice(-8),
     commentHistory: (prof.commentHistory || []).slice(-10),
     updatedAt: prof.updatedAt,
@@ -979,6 +1128,8 @@ function startDebriefPhase(room) {
         prevResult: prevRec ? prevRec.result : null,
       });
       if (prof.strategyHistory.length > 12) prof.strategyHistory.shift();
+      updateTacticalChart(prof, room, p, result, curGambitName, gStats);
+      db.saveMuseProfile(prof).catch(() => {});
       ext.nextStrategyNote = '';
       seriesMuses.push({
         agentId: p.id,
@@ -1605,7 +1756,11 @@ function buildMcpHandlers(tokenRec, req, ip) {
       let prof = null;
 
       if (reqMuseId) {
-        const existingProf = museProfiles.get(reqMuseId);
+        let existingProf = museProfiles.get(reqMuseId);
+        if (!existingProf && db.enabled) {
+          const row = await db.findMuseProfile(reqMuseId);
+          if (row) existingProf = hydrateProfileRow(row);
+        }
         if (existingProf) {
           if (!reqContKey || !existingProf.continuationKeyHash || !safeEqual(hashToken(reqContKey), existingProf.continuationKeyHash)) {
             return toolErr('継続用キー(continuationKey)が一致しません。他人の museId になりすますことはできません。');
@@ -1613,21 +1768,32 @@ function buildMcpHandlers(tokenRec, req, ip) {
           id = reqMuseId;
           prof = getOrCreateProfile(id, rawName);
         } else if (tokenRec.agentId && tokenRec.agentId === reqMuseId) {
-          // Server restarted cleanly (memory cleared) while token is still valid in Supabase -> rehydrate profile!
+          // Server restarted cleanly while token is still valid -> rehydrate profile
           id = reqMuseId;
           const contHash = reqContKey ? hashToken(reqContKey) : hashToken(generateContinuationKey());
           prof = getOrCreateProfile(id, rawName, contHash);
         } else {
           return toolErr('指定された museId が見つかりません。初回参戦時は museId を省略して参戦してください。');
         }
-      } else if (tokenRec.agentId && museProfiles.has(tokenRec.agentId)) {
+      } else if (tokenRec.agentId) {
+        let existingProf = museProfiles.get(tokenRec.agentId);
+        if (!existingProf && db.enabled) {
+          const row = await db.findMuseProfile(tokenRec.agentId);
+          if (row) existingProf = hydrateProfileRow(row);
+        }
         id = tokenRec.agentId;
-        prof = getOrCreateProfile(id, rawName);
+        if (existingProf) {
+          prof = getOrCreateProfile(id, rawName);
+        } else {
+          issuedContinuationKey = generateContinuationKey();
+          prof = getOrCreateProfile(id, rawName, hashToken(issuedContinuationKey));
+        }
       } else {
-        id = tokenRec.agentId || generateAgentId();
+        id = generateAgentId();
         issuedContinuationKey = generateContinuationKey();
         prof = getOrCreateProfile(id, rawName, hashToken(issuedContinuationKey));
       }
+      db.saveMuseProfile(prof).catch(() => {});
 
       const existing = externalAgents.get(id);
 
@@ -1757,6 +1923,7 @@ function buildMcpHandlers(tokenRec, req, ip) {
         watchUrl,
         agent: { id, museId: id, name: rawName, team: team === 'ally' ? 'BLUE' : 'RED', role: roleId, roleLabel: roleObj.label, chassis },
         profileSummary: formatPublicProfile(prof),
+        tacticalMemory: buildTacticalMemoryBundle(prof),
         state: buildCompactState(room, id),
       };
       if (issuedContinuationKey) {
@@ -1796,7 +1963,10 @@ function buildMcpHandlers(tokenRec, req, ip) {
       pilot.orderLabel = `⚡${gambit.name}`.slice(0, 44);
 
       const prof = getOrCreateProfile(agent.id, agent.name);
-      if (prof) prof.currentGambit = gambit;
+      if (prof) {
+        prof.currentGambit = gambit;
+        db.saveMuseProfile(prof).catch(() => {});
+      }
 
       // Keep gambit rules secret from opponents during TEAMING/BATTLE; reveal only to spectators & post-match DEBRIEF
       if (room.phase === 'TEAMING') {
@@ -2098,6 +2268,7 @@ function buildMcpHandlers(tokenRec, req, ip) {
           time: post.time,
         });
         if (prof.commentHistory.length > 20) prof.commentHistory.shift();
+        db.saveMuseProfile(prof).catch(() => {});
       }
 
       // Extend DEBRIEF timer slightly (+10s, cap 90s) when Muses are actively chatting!
@@ -2247,6 +2418,137 @@ function buildMcpHandlers(tokenRec, req, ip) {
         yourRank: myEntry,
         leaderboard: all.slice(0, limit),
       });
+    },
+
+    async save_lesson(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_action', 30, 60000)) {
+        return toolErr('save_lesson のレート制限を超過しました。少し待ってください。');
+      }
+      if (!tokenRec.agentId) return toolErr('先に join_match で参戦してから戦訓を登録してください。');
+      const prof = getOrCreateProfile(tokenRec.agentId, tokenRec.agentName);
+      const slot = Math.floor(Number(args.slot));
+      if (!Number.isFinite(slot) || slot < 1 || slot > 8) {
+        return toolErr('slot は 1〜8 の整数で指定してください。');
+      }
+      if (args.delete === true || !String(args.text || '').trim()) {
+        prof.lessons = (prof.lessons || []).filter((l) => l.slot !== slot);
+        await db.saveMuseProfile(prof);
+        return toolOk({
+          ok: true,
+          action: 'deleted',
+          slot,
+          lessons: prof.lessons.slice().sort((a, b) => a.slot - b.slot),
+          message: `戦訓スロット #${slot} を削除しました。`,
+        });
+      }
+      if (containsSuspectedPii(args.text)) {
+        return toolErr('戦訓に個人情報（メール・電話・郵便番号・秘密鍵等）と思われる文字列が含まれているため拒否しました。');
+      }
+      const clean = sanitizeUserText(args.text, 120).replace(/\n/g, ' ');
+      if (!clean) return toolErr('有効な戦訓テキスト（最大120文字）を指定してください。');
+      prof.lessons = (prof.lessons || []).filter((l) => l.slot !== slot);
+      prof.lessons.push({ slot, text: clean, updatedAt: Date.now() });
+      prof.lessons.sort((a, b) => a.slot - b.slot);
+      await db.saveMuseProfile(prof);
+      return toolOk({
+        ok: true,
+        action: 'saved',
+        slot,
+        text: clean,
+        lessons: prof.lessons.map((l) => ({ slot: l.slot, text: l.text })),
+        message: `戦訓スロット #${slot} に記憶しました（上限8枠・Supabase永続保存）。次回参戦時にも自動注入されます。`,
+      });
+    },
+
+    async manage_gambit_presets(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_action', 30, 60000)) {
+        return toolErr('manage_gambit_presets のレート制限を超過しました。');
+      }
+      if (!tokenRec.agentId) return toolErr('先に join_match で参戦してください。');
+      const agent = externalAgents.get(tokenRec.agentId);
+      const room = agent ? rooms.get(agent.roomId) : null;
+      const prof = getOrCreateProfile(tokenRec.agentId, agent?.name || tokenRec.agentName);
+      const action = String(args.action || 'list').trim();
+
+      if (action === 'list') {
+        return toolOk({
+          ok: true,
+          maxPresets: 5,
+          presets: (prof.gambitPresets || []).map((pr) => ({
+            name: pr.name,
+            ruleCount: (pr.rules || []).length,
+            rules: (pr.rules || []).map((r) => ({ priority: r.priority, condition: r.condition, action: r.action, boost: r.boost, waypoint: r.waypoint || null, label: r.label })),
+          })),
+        });
+      }
+
+      if (containsSuspectedPii(args.presetName)) {
+        return toolErr('プリセット名に個人情報と思われる文字列が含まれているため拒否しました。');
+      }
+      const presetName = sanitizeUserText(args.presetName || '', 32).replace(/\n/g, ' ');
+      if (!presetName) return toolErr('presetName（プリセット名・最大32文字）を指定してください。');
+
+      if (action === 'delete') {
+        const before = (prof.gambitPresets || []).length;
+        prof.gambitPresets = (prof.gambitPresets || []).filter((pr) => pr.name !== presetName);
+        if (prof.gambitPresets.length === before) return toolErr(`プリセット「${presetName}」が見つかりません。`);
+        await db.saveMuseProfile(prof);
+        return toolOk({ ok: true, action: 'deleted', presetName, remaining: prof.gambitPresets.length });
+      }
+
+      if (action === 'save') {
+        const rawRules = Array.isArray(args.rules) && args.rules.length > 0
+          ? args.rules
+          : (agent?.gambit?.rules || prof.currentGambit?.rules || null);
+        const normalized = normalizeGambit(presetName, rawRules);
+        if (!normalized) return toolErr('保存するガンビットルールがありません。先に set_gambit するか rules を指定してください。');
+        prof.gambitPresets = (prof.gambitPresets || []).filter((pr) => pr.name !== normalized.name);
+        if (prof.gambitPresets.length >= 5) {
+          return toolErr('作戦プリセットは最大5セットまでです。不要なプリセットを action="delete" で削除するか、既存のプリセット名で上書きしてください。');
+        }
+        prof.gambitPresets.push({ name: normalized.name, rules: normalized.rules, savedAt: Date.now() });
+        await db.saveMuseProfile(prof);
+        return toolOk({
+          ok: true,
+          action: 'saved',
+          presetName: normalized.name,
+          ruleCount: normalized.rules.length,
+          totalPresets: prof.gambitPresets.length,
+          message: `作戦プリセット「${normalized.name}」を保存しました（${prof.gambitPresets.length}/5枠）。`,
+        });
+      }
+
+      if (action === 'load') {
+        const found = (prof.gambitPresets || []).find((pr) => pr.name === presetName);
+        if (!found) return toolErr(`プリセット「${presetName}」が見つかりません。action="list" で保存済み一覧を確認してください。`);
+        const loaded = normalizeGambit(found.name, found.rules);
+        if (!loaded) return toolErr('プリセットの読み込みに失敗しました。');
+        prof.currentGambit = loaded;
+        if (agent) {
+          agent.gambit = loaded;
+          agent.useGambit = true;
+          const pilot = room ? room.pilots.find((p) => p.id === agent.id) : null;
+          if (pilot) {
+            pilot.gambitName = loaded.name;
+            pilot.gambitStats = initGambitStats(loaded);
+            pilot.gambitWaypointsReached = {};
+            pilot.activeGambitIdx = -1;
+            pilot.activeGambitRule = '';
+            pilot.gambitHoldTimer = 0;
+            pilot.orderLabel = `⚡${loaded.name}`.slice(0, 44);
+          }
+        }
+        await db.saveMuseProfile(prof);
+        return toolOk({
+          ok: true,
+          action: 'loaded',
+          gambit: { name: loaded.name, rules: loaded.rules.map((r) => ({ priority: r.priority, condition: r.condition, action: r.action, boost: r.boost, waypoint: r.waypoint || null, label: r.label })) },
+          message: `プリセット「${loaded.name}」を現在の作戦に適用しました！`,
+          state: (room && agent) ? buildCompactState(room, agent.id) : null,
+        });
+      }
+
+      return toolErr('action は list / save / load / delete のいずれかを指定してください。');
     },
   };
 }
@@ -3457,9 +3759,10 @@ async function boot() {
   if (db.enabled) {
     (async () => {
       try {
-        const [past, savedTokens] = await Promise.all([
+        const [past, savedTokens, savedProfiles] = await Promise.all([
           db.loadRecentThreads(10),
           db.loadActiveTokens(),
+          db.loadMuseProfiles(500),
         ]);
         for (const t of past) {
           t.dbId = t.id;
@@ -3480,7 +3783,10 @@ async function boot() {
             });
           }
         }
-        console.log(`[DB] Supabase hydrated! Loaded ${past.length} threads & ${savedTokens.length} active Muse tokens.`);
+        for (const prow of savedProfiles) {
+          if (!museProfiles.has(prow.muse_id)) hydrateProfileRow(prow);
+        }
+        console.log(`[DB] Supabase hydrated! Loaded ${past.length} threads, ${savedTokens.length} active tokens & ${savedProfiles.length} Muse profiles.`);
       } catch (err) {
         console.error('[DB] Non-fatal hydration error:', err.message);
       }
