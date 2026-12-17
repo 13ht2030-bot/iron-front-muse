@@ -236,20 +236,39 @@ class DbStore {
     return Array.isArray(rows) && rows[0] ? rows[0] : null;
   }
 
+  async findTokenAnyStatus(tokenHash) {
+    if (!this.enabled || !tokenHash) return null;
+    const rows = await this._req(
+      `iron_muse_tokens?select=token_hash,agent_id,agent_name,created_at,revoked_at&token_hash=eq.${encodeURIComponent(tokenHash)}&limit=1`
+    );
+    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+  }
+
   async saveToken(record) {
     if (!this.enabled) return true;
     // M1: Do NOT send revoked_at on upsert so a concurrent revoke is never overwritten
-    const res = await this._req('iron_muse_tokens', {
-      method: 'POST',
-      prefer: 'resolution=merge-duplicates,return=minimal',
-      body: {
-        token_hash: record.tokenHash,
-        agent_id: record.agentId || null,
-        agent_name: record.agentName || null,
-        created_at: new Date(record.createdAt).toISOString(),
-      },
-    });
-    return res !== null;
+    try {
+      const res = await fetch(`${this.url}/rest/v1/iron_muse_tokens`, {
+        method: 'POST',
+        headers: this._headers('resolution=merge-duplicates,return=minimal'),
+        body: JSON.stringify({
+          token_hash: record.tokenHash,
+          agent_id: record.agentId || null,
+          agent_name: record.agentName || null,
+          created_at: new Date(record.createdAt).toISOString(),
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        console.error(`[Supabase POST iron_muse_tokens] HTTP ${res.status}: ${txt.slice(0, 160)}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.error('[Supabase POST iron_muse_tokens] Error:', err.message);
+      return false;
+    }
   }
 
   async revokeToken(tokenHash) {
@@ -306,18 +325,29 @@ class DbStore {
       lessons: (prof.lessons || []).slice(0, 8),
       gambitPresets: (prof.gambitPresets || []).slice(0, 5),
     };
-    const res = await this._req('iron_muse_profiles', {
-      method: 'POST',
-      prefer: 'resolution=merge-duplicates,return=minimal',
-      body: {
-        muse_id: prof.museId,
-        name: prof.name || 'Unknown Muse',
-        continuation_key_hash: prof.continuationKeyHash || null,
-        profile_json: payload,
-        updated_at: new Date().toISOString(),
-      },
-    });
-    return res !== null;
+    try {
+      const res = await fetch(`${this.url}/rest/v1/iron_muse_profiles`, {
+        method: 'POST',
+        headers: this._headers('resolution=merge-duplicates,return=minimal'),
+        body: JSON.stringify({
+          muse_id: prof.museId,
+          name: prof.name || 'Unknown Muse',
+          continuation_key_hash: prof.continuationKeyHash || null,
+          profile_json: payload,
+          updated_at: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        console.error(`[Supabase POST iron_muse_profiles] HTTP ${res.status}: ${txt.slice(0, 160)}`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.error('[Supabase POST iron_muse_profiles] Error:', err.message);
+      return false;
+    }
   }
 }
 

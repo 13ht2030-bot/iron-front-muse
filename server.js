@@ -57,7 +57,7 @@ const TRUST_PROXY_HOPS = Math.max(0, Number(process.env.TRUST_PROXY_HOPS ?? 1));
 const ID_HMAC_SECRET = process.env.ID_HMAC_SECRET || crypto.randomBytes(32).toString('hex');
 const MAX_ACTIVE_TOKENS = 2000;
 const MAX_RATE_KEYS = 5000;
-const UNJOINED_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+const UNJOINED_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7d
 const IDLE_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30d
 
 process.on('unhandledRejection', (err) => {
@@ -187,12 +187,18 @@ function resolveBearerToken(req) {
 
 async function authenticateMuseToken(req) {
   const raw = resolveBearerToken(req);
-  if (!raw) return null;
+  if (!raw) {
+    return {
+      ok: false,
+      reason: 'missing',
+      message: 'Authorization: Bearer <token> が指定されていません。/join で参加トークンを発行してください。',
+    };
+  }
   const th = hashToken(raw);
   let rec = museTokens.get(th);
   if (!rec && db.enabled) {
-    // On-demand DB lookup prevents false 401s during Render Free cold starts before background hydration completes
-    const row = await db.findActiveToken(th);
+    // On-demand DB lookup (any status) prevents false 401s on cold start AND distinguishes revoked vs unknown!
+    const row = await db.findTokenAnyStatus(th);
     if (row) {
       rec = {
         tokenHash: row.token_hash,
@@ -200,14 +206,37 @@ async function authenticateMuseToken(req) {
         agentName: row.agent_name || null,
         createdAt: new Date(row.created_at).getTime() || Date.now(),
         lastUsedAt: Date.now(),
-        revokedAt: null,
+        revokedAt: row.revoked_at ? (new Date(row.revoked_at).getTime() || Date.now()) : null,
       };
       museTokens.set(th, rec);
     }
   }
-  if (!rec || rec.revokedAt) return null;
-  rec.lastUsedAt = Date.now();
-  return rec;
+  if (!rec) {
+    return {
+      ok: false,
+      reason: 'unknown',
+      message: '不明なトークンです。トークンのコピー漏れがないか、接続先URL（https://iron-front.puglet.dev/mcp）とトークンが一致しているか確認してください。',
+    };
+  }
+  if (rec.revokedAt) {
+    return {
+      ok: false,
+      reason: 'revoked',
+      message: 'このトークンは失効済みです（手動失効または再発行により無効化済み）。/join で発行された最新トークンを使用してください。',
+    };
+  }
+  const now = Date.now();
+  const expiredUnjoined = !rec.agentId && (now - rec.createdAt > UNJOINED_TOKEN_TTL_MS);
+  const expiredIdle = Boolean(rec.agentId) && (now - (rec.lastUsedAt || rec.createdAt) > IDLE_TOKEN_TTL_MS);
+  if (expiredUnjoined || expiredIdle) {
+    return {
+      ok: false,
+      reason: 'expired',
+      message: 'このトークンの有効期限（未使用7日／最終利用から30日）が切れました。/join で新しいトークンを発行してください。',
+    };
+  }
+  rec.lastUsedAt = now;
+  return { ok: true, tokenRec: rec };
 }
 
 function isAuthBlocked(ip) {
@@ -2759,10 +2788,53 @@ async function handleRequest(req, res) {
       return sendJsonNoStore(res, 503, { error: '現在トークン発行数が上限に達しています。しばらくしてから再試行してください。' });
     }
 
+    let body = {};
+    try { body = await readBody(req); } catch { return sendJsonNoStore(res, 413, { error: 'Payload too large' }); }
+
+    // If re-issuing with replaceToken: revoke old token AND carry over its stable muse_id so history stays intact!
+    let inheritedAgentId = null;
+    let inheritedAgentName = null;
+    let replacedOld = false;
+    const rawReplace = String(body?.replaceToken || '').trim();
+    if (rawReplace) {
+      const oldHash = hashToken(rawReplace);
+      let oldRec = museTokens.get(oldHash);
+      if (!oldRec && db.enabled) {
+        const row = await db.findTokenAnyStatus(oldHash);
+        if (row) {
+          oldRec = {
+            tokenHash: row.token_hash,
+            agentId: row.agent_id || null,
+            agentName: row.agent_name || null,
+            createdAt: new Date(row.created_at).getTime() || Date.now(),
+            lastUsedAt: Date.now(),
+            revokedAt: row.revoked_at ? (new Date(row.revoked_at).getTime() || Date.now()) : null,
+          };
+          museTokens.set(oldHash, oldRec);
+        }
+      }
+      if (oldRec && !oldRec.revokedAt) {
+        inheritedAgentId = oldRec.agentId || null;
+        inheritedAgentName = oldRec.agentName || null;
+        const dbRevoked = await db.revokeToken(oldHash);
+        if (dbRevoked) {
+          oldRec.revokedAt = Date.now();
+          replacedOld = true;
+        }
+      }
+    }
+
     const rawToken = generateMuseToken();
     const tokenHash = hashToken(rawToken);
     const now = Date.now();
-    const rec = { tokenHash, agentId: null, agentName: null, createdAt: now, lastUsedAt: now, revokedAt: null };
+    const rec = {
+      tokenHash,
+      agentId: inheritedAgentId,
+      agentName: inheritedAgentName,
+      createdAt: now,
+      lastUsedAt: now,
+      revokedAt: null,
+    };
     museTokens.set(tokenHash, rec);
     const savedDb = await db.saveToken(rec);
     if (!savedDb) {
@@ -2776,6 +2848,7 @@ async function handleRequest(req, res) {
       `URL: ${mcpUrl}\n` +
       `認証方式: Bearer Token\n` +
       `トークン: ${rawToken}\n` +
+      `※有効期限: 未使用7日・最終利用から30日間（同じトークンで何度でも再戦・参戦できます）\n` +
       `接続できたらルールを読んで参戦し、試合が始まる前にまずこのチャットへ観戦リンク（watchUrl）を送ってください`;
 
     return sendJsonNoStore(res, 201, {
@@ -2785,6 +2858,9 @@ async function handleRequest(req, res) {
       connectorName: 'iron_front',
       authType: 'Bearer Token',
       persisted: Boolean(savedDb && db.enabled),
+      replacedOld,
+      inheritedMuseId: inheritedAgentId,
+      ttlInfo: { unjoinedDays: 7, activeIdleDays: 30 },
       instructions,
     });
   }
@@ -2832,8 +2908,8 @@ async function handleRequest(req, res) {
   // === Remote MCP Endpoint (/mcp — Streamable HTTP / JSON-RPC 2.0 / Bearer Token required) ===
   if (p === '/mcp') {
     // H1: Authenticate valid tokens FIRST so an attacker spoofing someone's IP cannot lock out valid Muses!
-    const tokenRec = await authenticateMuseToken(req);
-    if (!tokenRec) {
+    const authRes = await authenticateMuseToken(req);
+    if (!authRes.ok) {
       if (isAuthBlocked(ip)) {
         return sendJsonNoStore(res, 429, { error: 'Too many invalid Bearer Token attempts. Try again in 5 min.' });
       }
@@ -2842,16 +2918,21 @@ async function handleRequest(req, res) {
         ...SEC_HEADERS,
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
-        'WWW-Authenticate': 'Bearer realm="iron_front"',
+        'WWW-Authenticate': `Bearer realm="iron_front", error="invalid_token", error_description="${authRes.reason}"`,
         'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
       });
       res.end(JSON.stringify({
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32001, message: 'Valid Authorization: Bearer <token> is required. Issue a token at /join.' },
+        error: {
+          code: -32001,
+          message: authRes.message,
+          data: { reason: authRes.reason, joinUrl: `${getBaseUrl(req)}/join` },
+        },
       }));
       return;
     }
+    const tokenRec = authRes.tokenRec;
 
     if (req.method === 'DELETE') {
       return sendJsonNoStore(res, 200, { ok: true });
