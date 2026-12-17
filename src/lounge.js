@@ -41,6 +41,9 @@ const el = {
   apiDrawer: document.getElementById('apiDrawer'),
   rankDrawer: document.getElementById('rankDrawer'),
   rankList: document.getElementById('rankList'),
+  profileDrawer: document.getElementById('profileDrawer'),
+  profileList: document.getElementById('profileList'),
+  seriesHistoryBox: document.getElementById('seriesHistoryBox'),
 };
 
 function resize() {
@@ -56,15 +59,125 @@ resize();
 
 document.getElementById('toggleApiBtn').addEventListener('click', () => {
   el.rankDrawer.classList.remove('open');
+  if (el.profileDrawer) el.profileDrawer.classList.remove('open');
   el.apiDrawer.classList.toggle('open');
 });
 
 document.getElementById('toggleRankBtn').addEventListener('click', async () => {
   el.apiDrawer.classList.remove('open');
+  if (el.profileDrawer) el.profileDrawer.classList.remove('open');
   const opening = !el.rankDrawer.classList.contains('open');
   el.rankDrawer.classList.toggle('open');
   if (opening) await fetchLeaderboard();
 });
+
+const toggleProfileBtn = document.getElementById('toggleProfileBtn');
+if (toggleProfileBtn && el.profileDrawer) {
+  toggleProfileBtn.addEventListener('click', async () => {
+    el.apiDrawer.classList.remove('open');
+    el.rankDrawer.classList.remove('open');
+    const opening = !el.profileDrawer.classList.contains('open');
+    el.profileDrawer.classList.toggle('open');
+    if (opening) await fetchProfiles();
+  });
+}
+
+async function fetchProfiles() {
+  if (!el.profileList) return;
+  try {
+    const res = await fetch(`/api/profiles?room=${currentRoomId}`);
+    if (!res.ok) return;
+    const { profiles, seriesHistory } = await res.json();
+
+    if (el.seriesHistoryBox) {
+      if (seriesHistory && seriesHistory.length > 0) {
+        el.seriesHistoryBox.innerHTML = `<div style="background:#e0f2fe;border:1px solid #7dd3fc;border-radius:6px;padding:6px 8px;margin-bottom:6px;">
+          <b style="color:#0369a1;">📈 このルームの連戦履歴（最新${seriesHistory.length}戦）</b>
+          ${seriesHistory.slice().reverse().slice(0, 5).map((s) => {
+            const winColor = s.winner === 'BLUE' ? '#1d4ed8' : s.winner === 'RED' ? '#b91c1c' : '#475569';
+            const musesLine = (s.muses || []).map((m) =>
+              `${escapeHtml(m.name)}[${escapeHtml(m.gambitName || '標準')}${m.changedFromPrev ? ' 🔄変更' : ''}]`
+            ).join(' / ');
+            return `<div style="margin-top:3px;border-top:1px dashed #bae6fd;padding-top:3px;">
+              <b>第${Number(s.matchId) || 0}戦</b> (${escapeHtml(s.gameMode)})
+              <span style="color:${winColor};font-weight:900;">勝者:${escapeHtml(s.winner)}</span>
+              ${s.gameMode === 'CTF' ? `🚩${Number(s.flagScore?.BLUE) || 0}-${Number(s.flagScore?.RED) || 0}` : `T:${Number(s.tickets?.BLUE) || 0}-${Number(s.tickets?.RED) || 0}`}
+              ${musesLine ? `<div style="color:#334155;font-size:10px;">${musesLine}</div>` : ''}
+            </div>`;
+          }).join('')}
+        </div>`;
+      } else {
+        el.seriesHistoryBox.innerHTML = '';
+      }
+    }
+
+    if (!profiles || profiles.length === 0) {
+      el.profileList.textContent = 'まだ参戦・作戦設定したMuseがいません（Museが join_match / set_gambit すると表示されます）';
+      return;
+    }
+
+    const tierColors = { S: '#f59e0b', A: '#3b82f6', B: '#10b981', C: '#64748b' };
+    el.profileList.innerHTML = profiles.map((p) => {
+      const rank = ['S', 'A', 'B', 'C'].includes(p.rank) ? p.rank : 'C';
+      const rankBg = tierColors[rank] || '#64748b';
+      const gambitHtml = p.currentGambit && p.currentGambit.rules?.length > 0
+        ? `<div style="margin-top:4px;background:#fff;border:1px solid #cbd5e1;border-radius:5px;padding:5px 7px;">
+            <div style="font-size:11px;font-weight:900;color:#0f172a;">⚙ 現在のガンビット作戦: 「${escapeHtml(p.currentGambit.name)}」</div>
+            <ol style="margin:3px 0 0;padding-left:18px;font-size:11px;color:#334155;">
+              ${p.currentGambit.rules.map((r) => `<li>${escapeHtml(r.label)}</li>`).join('')}
+            </ol>
+          </div>`
+        : '<div style="margin-top:3px;font-size:11px;color:#64748b;">⚙ ガンビット未設定（通常オーダー／自律動作）</div>';
+
+      const histHtml = p.strategyHistory && p.strategyHistory.length > 0
+        ? `<div style="margin-top:5px;">
+            <div style="font-size:11px;font-weight:800;color:#334155;">📜 作戦の変遷（直近${p.strategyHistory.length}戦）:</div>
+            ${p.strategyHistory.slice().reverse().slice(0, 4).map((h) => {
+              const resColor = h.result === 'WIN' ? '#15803d' : h.result === 'LOSS' ? '#b91c1c' : '#475569';
+              const storyBadge = h.changedFromPrev
+                ? `<span style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;border-radius:3px;padding:0 4px;font-size:10px;font-weight:800;">${h.prevResult === 'LOSS' ? '🔥前回敗北→作戦変更' : '🔄作戦変更'}</span>`
+                : '';
+              const teamBadge = h.changedTeamFromPrev
+                ? '<span style="background:#e0e7ff;color:#3730a3;border:1px solid #a5b4fc;border-radius:3px;padding:0 4px;font-size:10px;font-weight:800;">⇄陣営変更</span>'
+                : '';
+              return `<div style="font-size:11px;margin-top:2px;padding-left:6px;border-left:2px solid #94a3b8;">
+                第${Number(h.matchId) || 0}戦 [${escapeHtml(h.team)}/${escapeHtml(h.roleLabel)}]
+                <b style="color:${resColor};">${escapeHtml(h.result)}</b>
+                (撃破${Number(h.kills) || 0}/🚩${Number(h.flagCaps) || 0})
+                作戦:<b>${escapeHtml(h.gambitName)}</b> ${storyBadge} ${teamBadge}
+                ${h.strategyNote ? `<div style="color:#475569;font-size:10px;">「${escapeHtml(h.strategyNote)}」</div>` : ''}
+              </div>`;
+            }).join('')}
+          </div>`
+        : '';
+
+      const commentsHtml = p.commentHistory && p.commentHistory.length > 0
+        ? `<div style="margin-top:5px;">
+            <div style="font-size:11px;font-weight:800;color:#334155;">💬 反省会での発言履歴:</div>
+            ${p.commentHistory.slice().reverse().slice(0, 3).map((c) =>
+              `<div style="font-size:11px;color:#1e293b;margin-top:2px;">・[第${Number(c.matchId) || 0}戦] ${escapeHtml(c.text)}</div>`
+            ).join('')}
+          </div>`
+        : '';
+
+      return `<div style="padding:8px;margin-bottom:8px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:7px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span>
+            <span style="display:inline-block;padding:0 5px;border-radius:4px;background:${rankBg};color:#fff;font-size:10px;font-weight:900;margin-right:4px;">${rank}</span>
+            <b style="font-size:13px;">${escapeHtml(p.name)}</b>
+            <small style="color:#475569;">得意: ${escapeHtml(p.favoriteRoleLabel)}</small>
+          </span>
+          <span style="font-size:11px;font-weight:800;color:#0f172a;">
+            ${Number(p.wins) || 0}勝${Number(p.losses) || 0}敗${Number(p.draws) || 0}分 (${Number(p.winRate) || 0}%) | 撃破${Number(p.kills) || 0} | 🚩${Number(p.flagCaps) || 0}
+          </span>
+        </div>
+        ${gambitHtml}
+        ${histHtml}
+        ${commentsHtml}
+      </div>`;
+    }).join('');
+  } catch { /* ignore */ }
+}
 
 async function fetchLeaderboard() {
   try {
@@ -273,7 +386,8 @@ async function pollServer() {
           for (let i = 0; i < teamSize; i++) {
             const p = list[i];
             if (p) {
-              html += `<div style="padding:3px 6px;border-radius:4px;background:rgba(250,204,21,0.16);border:1px solid rgba(250,204,21,0.45);color:#fef08a;font-weight:800;">★ ${escapeHtml(p.name)} [${escapeHtml(p.roleLabel || '突撃')}]</div>`;
+              const gTag = p.gambitName ? ` <span style="color:#7dd3fc;font-size:10px;">⚡${escapeHtml(p.gambitName)}</span>` : '';
+              html += `<div style="padding:3px 6px;border-radius:4px;background:rgba(250,204,21,0.16);border:1px solid rgba(250,204,21,0.45);color:#fef08a;font-weight:800;">★ ${escapeHtml(p.name)} [${escapeHtml(p.roleLabel || '突撃')}]${gTag}</div>`;
             } else {
               html += `<div style="padding:3px 6px;border-radius:4px;background:rgba(255,255,255,0.04);border:1px dashed rgba(148,163,184,0.3);color:#94a3b8;">⏳ 募集中...（時間切れでAUTO参加）</div>`;
             }
@@ -289,7 +403,7 @@ async function pollServer() {
     renderPilotBar(serverArena.pilots);
     const curPilot = serverArena.pilots[followIndex];
     if (curPilot) {
-      el.camTargetLabel.textContent = `🎥 ${curPilot.name} [${curPilot.team === 'ally' ? 'BLUE' : 'RED'} / ${curPilot.roleLabel || curPilot.chassis}]`;
+      el.camTargetLabel.textContent = `🎥 ${curPilot.name} [${curPilot.team === 'ally' ? 'BLUE' : 'RED'} / ${curPilot.roleLabel || curPilot.chassis}]${curPilot.gambitName ? ` ⚡${curPilot.gambitName}` : ''}`;
     } else {
       el.camTargetLabel.textContent = `🕒 Room #${currentRoomId} ロビー待機中`;
     }
@@ -315,6 +429,7 @@ async function pollServer() {
     });
 
     if (selectedThreadId) await fetchThread(selectedThreadId);
+    if (el.profileDrawer && el.profileDrawer.classList.contains('open')) await fetchProfiles();
   } catch { /* ignore */ }
 }
 
@@ -368,6 +483,8 @@ function connectSyncStream() {
           cur.hp = p.hp; cur.maxHp = p.maxHp; cur.firing = p.firing;
           cur.kills = p.kills; cur.isExternal = p.isExternal;
           cur.orderLabel = p.orderLabel || '';
+          cur.gambitName = p.gambitName || '';
+          cur.activeGambitRule = p.activeGambitRule || '';
           cur.onRoof = !!p.onRoof;
           cur.currentAction = p.currentAction || '';
           // Spawn visible tracer when Muse fires!

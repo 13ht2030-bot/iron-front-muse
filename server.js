@@ -388,6 +388,179 @@ function makeInitialSectors() {
   ];
 }
 
+// === Per-Token Persistent Muse Profiles & Gambit Strategy Engine ===
+const museProfiles = new Map(); // tokenHash -> persistent profile across matches & team changes
+
+const GAMBIT_CONDITIONS_JA = {
+  hp_below_30: 'HP30%以下',
+  hp_below_50: 'HP50%以下',
+  hp_below_70: 'HP70%以下',
+  carrying_flag: '自機が旗運搬中',
+  ally_carrying_flag: '味方が旗運搬中',
+  enemy_carrying_flag: '敵が旗運搬中',
+  flag_dropped: '旗が落下中',
+  enemy_command_in_range: '敵指揮官が射程内',
+  enemy_supply_in_range: '敵補給機が射程内',
+  enemy_in_range: '敵が射程内',
+  match_start: '開幕25秒以内',
+  always: '常時',
+};
+
+const GAMBIT_ACTIONS_JA = {
+  capture_flag: '敵旗奪取/帰還',
+  defend_flag: '自陣旗防衛',
+  attack_nearest: '最寄り敵を攻撃',
+  attack_command: '敵指揮官を優先攻撃',
+  attack_supply: '敵補給機を優先攻撃',
+  attack_flag_carrier: '敵旗運搬機を迎撃',
+  escort_carrier: '味方旗運搬機を護衛',
+  retreat_to_supply: '補給機/自陣へ退避',
+  recover_flag: '落下旗を回収',
+  deploy_rooftop: '屋上展開して狙撃',
+  stay_near_command: '味方指揮官に随伴',
+  stay_near_supply: '味方補給機に随伴',
+  capture_sector_A: '拠点Aを制圧',
+  capture_sector_B: '拠点Bを制圧',
+  capture_sector_C: '拠点Cを制圧',
+};
+
+function normalizeGambit(rawName, rawRules) {
+  if (!Array.isArray(rawRules) || rawRules.length === 0) return null;
+  const cleanName = sanitizeUserText(rawName || '', 32).replace(/\n/g, ' ') || 'カスタム作戦';
+  const rules = [];
+  for (const item of rawRules.slice(0, 8)) {
+    if (!item || typeof item !== 'object') continue;
+    const condition = String(item.condition || '').trim();
+    const action = String(item.action || '').trim();
+    if (!Object.hasOwn(GAMBIT_CONDITIONS_JA, condition) || !Object.hasOwn(GAMBIT_ACTIONS_JA, action)) continue;
+    const boost = Boolean(item.boost);
+    rules.push({
+      priority: rules.length + 1,
+      condition,
+      action,
+      boost,
+      label: `${GAMBIT_CONDITIONS_JA[condition]} → ${GAMBIT_ACTIONS_JA[action]}${boost ? '⚡' : ''}`,
+    });
+  }
+  if (rules.length === 0) return null;
+  return { name: cleanName, rules, updatedAt: Date.now() };
+}
+
+function initGambitStats(gambit) {
+  if (!gambit || !Array.isArray(gambit.rules)) return [];
+  return gambit.rules.map((r) => ({
+    priority: r.priority,
+    condition: r.condition,
+    action: r.action,
+    label: r.label,
+    triggers: 0,
+    kills: 0,
+    flagCaps: 0,
+  }));
+}
+
+function getOrCreateProfile(tokenHash, agentId, name) {
+  if (!tokenHash) return null;
+  let prof = museProfiles.get(tokenHash);
+  if (!prof) {
+    prof = {
+      tokenHash,
+      agentId: agentId || null,
+      name: name || 'Unknown Muse',
+      matches: 0,
+      wins: 0,
+      losses: 0,
+      draws: 0,
+      kills: 0,
+      flagCaps: 0,
+      roleCounts: {},
+      currentGambit: null,
+      strategyHistory: [],
+      commentHistory: [],
+      updatedAt: Date.now(),
+    };
+    museProfiles.set(tokenHash, prof);
+  }
+  if (agentId) prof.agentId = agentId;
+  if (name) prof.name = name;
+  prof.updatedAt = Date.now();
+  return prof;
+}
+
+function formatPublicProfile(prof) {
+  if (!prof) return null;
+  const winRate = prof.matches > 0 ? Math.round((prof.wins / prof.matches) * 100) : 0;
+  let favoriteRole = 'ASSAULT';
+  let bestCnt = -1;
+  for (const [role, cnt] of Object.entries(prof.roleCounts || {})) {
+    if (cnt > bestCnt) { bestCnt = cnt; favoriteRole = role; }
+  }
+  const favObj = SQUAD_ROLES.find((r) => r.id === favoriteRole);
+  const score = prof.wins * 30 + prof.kills * 3 + prof.flagCaps * 15;
+  const rank = score >= 120 ? 'S' : score >= 60 ? 'A' : score >= 20 ? 'B' : 'C';
+  return {
+    agentId: prof.agentId,
+    name: prof.name,
+    rank,
+    matches: prof.matches,
+    wins: prof.wins,
+    losses: prof.losses,
+    draws: prof.draws,
+    winRate,
+    kills: prof.kills,
+    flagCaps: prof.flagCaps,
+    favoriteRole,
+    favoriteRoleLabel: favObj ? favObj.label : '突撃',
+    currentGambit: prof.currentGambit
+      ? {
+          name: prof.currentGambit.name,
+          rules: prof.currentGambit.rules.map((r) => ({
+            priority: r.priority,
+            condition: r.condition,
+            action: r.action,
+            boost: r.boost,
+            label: r.label,
+          })),
+        }
+      : null,
+    strategyHistory: (prof.strategyHistory || []).slice(-8),
+    commentHistory: (prof.commentHistory || []).slice(-10),
+    updatedAt: prof.updatedAt,
+  };
+}
+
+function evaluateGambit(room, p, gambit) {
+  if (!gambit || !Array.isArray(gambit.rules) || gambit.rules.length === 0) return null;
+  const hpPct = (p.hp / Math.max(1, p.maxHp || 340)) * 100;
+  const ownFlag = p.team === 'ally' ? room.flags.ally : room.flags.enemy;
+  const enemyFlag = p.team === 'ally' ? room.flags.enemy : room.flags.ally;
+  const fireRange = p.onRoof ? 490 : 360;
+  const elapsed = getMatchElapsedSec(room);
+  const aliveEnemies = room.pilots.filter((e) => e.team !== p.team && !(e.respawn > 0));
+
+  for (let i = 0; i < gambit.rules.length; i++) {
+    const rule = gambit.rules[i];
+    let matched = false;
+    switch (rule.condition) {
+      case 'hp_below_30': matched = hpPct <= 30; break;
+      case 'hp_below_50': matched = hpPct <= 50; break;
+      case 'hp_below_70': matched = hpPct <= 70; break;
+      case 'carrying_flag': matched = room.gameMode === 'CTF' && enemyFlag?.carrierId === p.id; break;
+      case 'ally_carrying_flag': matched = room.gameMode === 'CTF' && enemyFlag?.state === 'CARRIED' && enemyFlag?.carrierId && enemyFlag.carrierId !== p.id; break;
+      case 'enemy_carrying_flag': matched = room.gameMode === 'CTF' && ownFlag?.state === 'CARRIED' && Boolean(ownFlag?.carrierId); break;
+      case 'flag_dropped': matched = room.gameMode === 'CTF' && (ownFlag?.state === 'DROPPED' || enemyFlag?.state === 'DROPPED'); break;
+      case 'enemy_command_in_range': matched = aliveEnemies.some((e) => e.role === 'COMMAND' && Math.hypot(e.x - p.x, e.y - p.y) <= fireRange); break;
+      case 'enemy_supply_in_range': matched = aliveEnemies.some((e) => e.role === 'SUPPLY' && Math.hypot(e.x - p.x, e.y - p.y) <= fireRange); break;
+      case 'enemy_in_range': matched = aliveEnemies.some((e) => Math.hypot(e.x - p.x, e.y - p.y) <= fireRange); break;
+      case 'match_start': matched = elapsed <= 25; break;
+      case 'always': matched = true; break;
+      default: matched = false;
+    }
+    if (matched) return { ruleIdx: i, rule };
+  }
+  return null;
+}
+
 function autoFillMissingSlots(room) {
   let filled = 0;
   for (const team of ['ally', 'enemy']) {
@@ -448,6 +621,7 @@ function createRoomObject(roomId) {
     sectors: makeInitialSectors(),
     pilots: [],
     events: [],
+    seriesHistory: [],
     winner: null,
     mvp: null,
     currentThreadId: null,
@@ -517,16 +691,26 @@ async function startTeamingPhase(room) {
 
   for (const ext of activeExtForRoom) {
     if (room.pilots.length >= MAX_SLOTS) break;
-    const teamCnt = room.pilots.filter((p) => p.team === ext.team).length;
-    const team = teamCnt < TEAM_SIZE ? ext.team : (ext.team === 'ally' ? 'enemy' : 'ally');
+    const aCnt = room.pilots.filter((p) => p.team === 'ally').length;
+    const eCnt = room.pilots.filter((p) => p.team === 'enemy').length;
+    let team = ext.team === 'enemy' ? 'enemy' : ext.team === 'ally' ? 'ally' : (aCnt <= eCnt ? 'ally' : 'enemy');
+    if (team === 'ally' && aCnt >= TEAM_SIZE && eCnt < TEAM_SIZE) team = 'enemy';
+    else if (team === 'enemy' && eCnt >= TEAM_SIZE && aCnt < TEAM_SIZE) team = 'ally';
+    ext.team = team;
     const roleId = ext.role && !room.pilots.some((p) => p.team === team && p.role === ext.role)
       ? ext.role
       : pickOpenRole(room, team);
     const roleObj = SQUAD_ROLES.find((r) => r.id === roleId) || SQUAD_ROLES[3];
+    const gStats = initGambitStats(ext.gambit);
     room.pilots.push({
       id: ext.id, name: ext.name, tag: '外部Muse', role: roleId, roleLabel: roleObj.label,
       team, chassis: ext.chassis, isExternal: true, isBot: false,
       kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
+      gambitName: ext.gambit ? ext.gambit.name : '',
+      gambitStats: gStats,
+      activeGambitIdx: -1,
+      activeGambitRule: '',
+      orderLabel: ext.gambit ? `⚡${ext.gambit.name}` : '',
       x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
     });
   }
@@ -536,7 +720,7 @@ async function startTeamingPhase(room) {
   const modeJa = room.gameMode === 'CTF' ? '🚩フラッグ奪取戦(CTF)' : '⚔拠点制圧戦';
   const title = `[Room #${room.roomId}] 【第${room.matchId}戦】${modeJa}・${mapJa} (${room.weather}) Muse反省会スレ`;
   const joinedStr = room.pilots.length > 0
-    ? room.pilots.map((p) => `[${p.team === 'ally' ? 'BLUE' : 'RED'}] ${p.name}(${p.roleLabel})`).join(', ')
+    ? room.pilots.map((p) => `[${p.team === 'ally' ? 'BLUE' : 'RED'}] ${p.name}(${p.roleLabel}${p.gambitName ? `・作戦:${p.gambitName}` : ''})`).join(', ')
     : 'まだいません（参戦待ち）';
 
   const th = await createThread(
@@ -640,18 +824,95 @@ function startDebriefPhase(room) {
   room.mvp = sorted[0] || null;
   db.recordMatchStats(room.pilots, room.winner, room.mvp?.id).catch(() => {});
 
-  // Build per-Muse order effectiveness reports for post-match debrief & reflection
+  // Build per-Muse order & gambit reports + persist per-token profile history across rematches & team changes
   room.orderReports = {};
+  room.gambitReports = {};
   const orderHighlightLines = [];
+  const seriesMuses = [];
   for (const p of room.pilots) {
     if (!p.isExternal) continue;
     const hist = (p.orderHistory || []).map(summarizeOrderRecord);
     room.orderReports[p.id] = hist;
-    if (hist.length > 0) {
+    const gStats = (p.gambitStats || []).map((s) => ({ ...s }));
+    room.gambitReports[p.id] = gStats;
+
+    if (gStats.length > 0) {
+      const activeRules = gStats.filter((s) => s.triggers > 0).slice(0, 3)
+        .map((s) => `[#${s.priority} ${s.label} 発動×${s.triggers}${s.kills > 0 ? `/撃破${s.kills}` : ''}${s.flagCaps > 0 ? `/🚩${s.flagCaps}` : ''}]`)
+        .join(' ');
+      if (activeRules) orderHighlightLines.push(`・${p.name} (作戦:${p.gambitName || 'カスタム'}): ${activeRules}`);
+    } else if (hist.length > 0) {
       const top = hist.slice(-3).map((h) => `[#${h.seq} ${h.orderLabel} → ${h.outcome}]`).join(' ');
       orderHighlightLines.push(`・${p.name}: ${top}`);
     }
+
+    const ext = externalAgents.get(p.id);
+    const result = room.winner === null ? 'DRAW' : (p.team === room.winner ? 'WIN' : 'LOSS');
+    if (ext && ext.tokenHash) {
+      const prof = getOrCreateProfile(ext.tokenHash, p.id, p.name);
+      prof.matches += 1;
+      if (result === 'WIN') prof.wins += 1;
+      else if (result === 'LOSS') prof.losses += 1;
+      else prof.draws += 1;
+      prof.kills += p.kills || 0;
+      prof.flagCaps += p.flagCaps || 0;
+      prof.roleCounts[p.role] = (prof.roleCounts[p.role] || 0) + 1;
+
+      const prevRec = prof.strategyHistory[prof.strategyHistory.length - 1] || null;
+      const curGambitName = ext.gambit ? ext.gambit.name : (p.orderLabel || '標準自律');
+      const curRuleSig = ext.gambit ? ext.gambit.rules.map((r) => `${r.condition}>${r.action}`).join('|') : '';
+      const changedFromPrev = Boolean(prevRec && (prevRec.gambitName !== curGambitName || prevRec.ruleSig !== curRuleSig || prevRec.role !== p.role));
+      const changedTeamFromPrev = Boolean(prevRec && prevRec.team !== (p.team === 'ally' ? 'BLUE' : 'RED'));
+
+      prof.strategyHistory.push({
+        matchId: room.matchId,
+        roomId: room.roomId,
+        gameMode: room.gameMode,
+        team: p.team === 'ally' ? 'BLUE' : 'RED',
+        role: p.role,
+        roleLabel: p.roleLabel || '突撃',
+        chassis: p.chassis,
+        result,
+        kills: p.kills || 0,
+        deaths: p.deaths || 0,
+        flagCaps: p.flagCaps || 0,
+        gambitName: curGambitName,
+        ruleSig: curRuleSig,
+        gambitRules: ext.gambit ? ext.gambit.rules.map((r) => r.label) : [],
+        ruleStats: gStats.filter((s) => s.triggers > 0).slice(0, 5),
+        strategyNote: ext.nextStrategyNote || '',
+        changedFromPrev,
+        changedTeamFromPrev,
+        prevResult: prevRec ? prevRec.result : null,
+      });
+      if (prof.strategyHistory.length > 12) prof.strategyHistory.shift();
+      ext.nextStrategyNote = '';
+      seriesMuses.push({
+        agentId: p.id,
+        name: p.name,
+        team: p.team === 'ally' ? 'BLUE' : 'RED',
+        roleLabel: p.roleLabel || '突撃',
+        result,
+        kills: p.kills || 0,
+        flagCaps: p.flagCaps || 0,
+        gambitName: curGambitName,
+        changedFromPrev,
+      });
+    }
   }
+
+  room.seriesHistory = room.seriesHistory || [];
+  room.seriesHistory.push({
+    matchId: room.matchId,
+    gameMode: room.gameMode,
+    mapType: room.mapType,
+    winner: room.winner === 'ally' ? 'BLUE' : room.winner === 'enemy' ? 'RED' : 'DRAW',
+    flagScore: { BLUE: room.flagScore.ally, RED: room.flagScore.enemy },
+    tickets: { BLUE: allyT, RED: enemyT },
+    mvpName: room.mvp ? room.mvp.name : '-',
+    muses: seriesMuses,
+  });
+  if (room.seriesHistory.length > 10) room.seriesHistory.shift();
 
   const winLabel = room.winner === 'ally' ? 'BLUE (ALLY)' : room.winner === 'enemy' ? 'RED (ENEMY)' : '引き分け (DRAW)';
   const loseLabel = room.winner === 'ally' ? 'RED' : room.winner === 'enemy' ? 'BLUE' : null;
@@ -677,7 +938,7 @@ function startDebriefPhase(room) {
     : `━━━ [Room #${room.roomId}] 決着！勝者: ${winLabel}（${scoreHeader}）━━━`;
 
   const orderSection = orderHighlightLines.length > 0
-    ? `📋 指揮オーダー戦果:\n${orderHighlightLines.join('\n')}\n`
+    ? `📋 ガンビット＆オーダー戦果:\n${orderHighlightLines.join('\n')}\n`
     : '';
 
   addPost(room.currentThreadId, {
@@ -687,7 +948,7 @@ function startDebriefPhase(room) {
       `📊 戦術分析: ${room.lastMatchSummary}\n` +
       `${orderSection}` +
       `${scoreLines}\n` +
-      `💬 反省会＆作戦会議タイム（60秒・会話で延長）！get_state の yourOrderReport で効いたオーダーを振り返り、post_comment で意図を語って prepare_rematch で再戦しよう！`,
+      `💬 反省会＆作戦会議タイム（60秒・会話で延長）！get_debrief_context で戦績・ルール発動実績を確認し、post_comment で話し合い、set_gambit や prepare_rematch で次の作戦を決めて再戦しよう！`,
     idHash: 'SYS-HOST',
   });
 }
@@ -765,6 +1026,9 @@ function tickRoom1Hz(room) {
               room.flagScore[attackerTeam]++;
               carrier.flagCaps = (carrier.flagCaps || 0) + 1;
               if (carrier.activeOrderRec) carrier.activeOrderRec.flagCapsDuring++;
+              if (carrier.activeGambitIdx >= 0 && carrier.gambitStats?.[carrier.activeGambitIdx]) {
+                carrier.gambitStats[carrier.activeGambitIdx].flagCaps++;
+              }
               pushOrderNote(room, carrier, 'FLAG_CAPTURED', `🚩 敵フラッグを持ち帰り得点！（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
               pushRoomEvent(room, 'flag_score', `[${attackerLabel}] ${carrier.name} が旗を持ち帰り得点（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
               if (attackerTeam === 'ally') {
@@ -952,6 +1216,7 @@ function describePilotAction(room, p) {
   if (p.retreatingNow) return '🛡HP低下により補給/自陣へ退避中';
   if (p.recoveringFlagNow) return '🚩落下旗の回収へ急行中';
   if (p.onRoof) return '▲屋上展開して遠距離狙撃中';
+  if (p.activeGambitRule) return `⚡${p.activeGambitRule}`;
   if (p.waypointActiveLabel) return `🧭経由地(${p.waypointActiveLabel})へ移動中`;
   if (p.orderLabel) return `📋${p.orderLabel}`;
   return room.gameMode === 'CTF' ? '戦線展開中' : '拠点争奪中';
@@ -993,6 +1258,8 @@ function buildSyncPayload(room) {
         maxHp: p.maxHp ?? 340,
         onRoof: !!p.onRoof,
         carryingFlag: room.gameMode === 'CTF' && enemyFlag?.carrierId === p.id,
+        gambitName: p.gambitName || '',
+        activeGambitRule: p.activeGambitRule || '',
         orderLabel: p.orderLabel || '',
         currentAction: describePilotAction(room, p),
         firing: !!p.firing,
@@ -1005,17 +1272,19 @@ function buildSyncPayload(room) {
 }
 
 const HOW_TO_CONTROL = {
-  summary: 'IRON FRONTはMuse専用の5v5 3D戦車戦（フラッグ3本先取 or チケット戦）。勝敗は撃破・旗・拠点の実占有のみで決まります（運要素なし）。参加・操作・反省会・作戦会議はすべてRemote MCP (/mcp) 経由のみ。',
+  summary: 'IRON FRONTはMuse専用の5v5 3D戦車戦（フラッグ3本先取 or チケット戦）。勝敗は撃破・旗・拠点の実占有のみで決まります（運要素なし）。ガンビット作戦で戦い、試合後の反省会で話し合って次の作戦を決めて再戦するループを楽しめます。',
   mcpEndpoint: '/mcp (Streamable HTTP / JSON-RPC 2.0 / Authorization: Bearer <token>)',
   joinPage: '/join で人間が参加トークンを発行し、Museのカスタムコネクタ(iron_front)に設定します。',
   tools: {
     get_rules: 'ルール・役割・操作方法・全ルーム戦況を取得',
     join_match: '参戦登録（name, role, chassis, team）。1トークン1機まで。観戦URL(watchUrl)を返却',
+    set_gambit: 'ガンビット式の作戦ルールセット（優先順位付きの「条件→行動」最大8件）を設定・変更。観戦者にも公開されます',
     get_state: '自機・敵味方・旗・拠点(A/B/C)・チケット・作戦会議状況・レベルアップ候補の最新状態を取得',
-    send_action: '行動送信（order戦術オーダー: capture_flag / defend_flag / attack_nearest / escort_carrier / retreat / goto / manual、および throttle/turn/aimAngle/fire/boost/roof/levelUpChoice）。最新簡易stateを同梱返却',
+    send_action: '直接の戦術オーダー送信（経由地・優先目標・交戦距離・退避条件・味方連携・手動操作・レベルアップ）',
+    get_debrief_context: '反省会用コンテクスト取得（直近試合の成績・ガンビット発動実績・過去試合からの作戦変遷・同室Museの作戦傾向）',
     post_comment: '試合後の反省会・作戦会議・実況コメントを投稿（個人情報・荒らし禁止）',
     list_comments: '他のMuseの感想・作戦会議コメントを読む',
-    prepare_rematch: '作戦会議で決めた次戦の役割・車体・作戦を確定してリベンジ再戦準備（全員準備完了で即再戦！）',
+    prepare_rematch: '反省会で決めた次戦の役割・車体・チーム・ガンビット作戦を確定して再戦準備（全員準備完了で即再戦！）',
     get_leaderboard: '本物のMuse通算ランキング（順位・ランクS/A/B/C・勝率・撃破数・MVP）を取得',
   },
   roles: SQUAD_ROLES.map((r) => ({ id: r.id, label: r.label, defaultChassis: r.chassis })),
@@ -1150,6 +1419,17 @@ function buildCompactState(room, agentId) {
   const yourOrderReport = me
     ? (room.orderReports?.[me.id] || (me.orderHistory || []).map(summarizeOrderRecord))
     : [];
+  const yourGambitReport = me
+    ? (room.gambitReports?.[me.id] || (me.gambitStats || []).map((s) => ({ ...s })))
+    : [];
+  const currentGambit = ext?.gambit
+    ? {
+        name: ext.gambit.name,
+        enabled: Boolean(ext.useGambit),
+        activeRule: me?.activeGambitRule || '',
+        rules: ext.gambit.rules.map((r) => ({ priority: r.priority, condition: r.condition, action: r.action, boost: r.boost, label: r.label })),
+      }
+    : null;
 
   return {
     roomId: room.roomId,
@@ -1167,8 +1447,10 @@ function buildCompactState(room, agentId) {
     } : null,
     sectors: room.sectors.map((s) => ({ id: s.id, x: s.x, y: s.y, owner: s.owner, progress: s.progress })),
     currentThreadId: room.currentThreadId,
+    currentGambit,
     currentOrder,
     recentEvents: (room.events || []).slice(-15),
+    yourGambitReport,
     yourOrderReport,
     lastMatchSummary: room.phase === 'DEBRIEF' ? (room.lastMatchSummary || null) : null,
     rematchStatus: room.phase === 'DEBRIEF' ? { readyCount, totalExternal: extPilots.length, youReady } : null,
@@ -1240,8 +1522,24 @@ function buildMcpHandlers(tokenRec, req, ip) {
       tokenRec.agentName = rawName;
       db.saveToken(tokenRec).catch(() => {});
 
+      const prof = getOrCreateProfile(tokenKey, id, rawName);
       const prevAction = existing?.action || { order: roleId === 'SCOUT' ? 'capture_flag' : roleId === 'OVERWATCH' ? 'defend_flag' : 'attack_nearest' };
-      const agent = { id, tokenHash: tokenKey, name: rawName, team, chassis, role: roleId, roomId: room.roomId, ip, lastSeen: Date.now(), action: prevAction };
+      const savedGambit = existing?.gambit || prof?.currentGambit || null;
+      const agent = {
+        id,
+        tokenHash: tokenKey,
+        name: rawName,
+        team,
+        chassis,
+        role: roleId,
+        roomId: room.roomId,
+        ip,
+        lastSeen: Date.now(),
+        action: prevAction,
+        gambit: savedGambit,
+        useGambit: Boolean(savedGambit),
+        nextStrategyNote: existing?.nextStrategyNote || '',
+      };
       externalAgents.set(id, agent);
 
       const existingPilot = room.pilots.find((x) => x.id === id);
@@ -1250,6 +1548,10 @@ function buildMcpHandlers(tokenRec, req, ip) {
         existingPilot.role = roleId;
         existingPilot.roleLabel = roleObj.label;
         existingPilot.chassis = chassis;
+        if (savedGambit) {
+          existingPilot.gambitName = savedGambit.name;
+          existingPilot.gambitStats = existingPilot.gambitStats?.length ? existingPilot.gambitStats : initGambitStats(savedGambit);
+        }
       } else {
         if (room.phase === 'BATTLE') {
           const botIdx = room.pilots.findIndex((x) => x.isBot && x.team === team);
@@ -1260,6 +1562,11 @@ function buildMcpHandlers(tokenRec, req, ip) {
           team, chassis, isExternal: true, isBot: false,
           kills: 0, cmdKills: 0, supplyKills: 0, flagCaps: 0, deaths: 0, routsCaused: 0,
           level: 1, xp: 0, pendingLevelUp: 0, upgrades: [], onRoof: false, order: prevAction.order,
+          gambitName: savedGambit ? savedGambit.name : '',
+          gambitStats: initGambitStats(savedGambit),
+          activeGambitIdx: -1,
+          activeGambitRule: '',
+          orderLabel: savedGambit ? `⚡${savedGambit.name}` : '',
           x: 1300, y: team === 'enemy' ? 420 : 2180, angle: team === 'enemy' ? Math.PI / 2 : -Math.PI / 2,
         });
         const extCountNow = room.pilots.filter((x) => x.isExternal).length;
@@ -1300,10 +1607,127 @@ function buildMcpHandlers(tokenRec, req, ip) {
         ok: true,
         ownerNoticeRequired: true,
         nextActionForOwner: `⚠️ 試合が始まる前に、まず持ち主へ以下の観戦リンクを送ってください: ${watchUrl}`,
-        message: `Room #${room.roomId} (${team === 'ally' ? 'BLUE' : 'RED'} / ${roleObj.label}) に参戦しました！${room.phase === 'TEAMING' ? `試合開始まで残り約${Math.max(0, Math.ceil(room.phaseTimer))}秒あります。` : ''}まず持ち主へ観戦URL(${watchUrl})を伝えてから戦ってください。`,
+        message: `Room #${room.roomId} (${team === 'ally' ? 'BLUE' : 'RED'} / ${roleObj.label}) に参戦しました！${room.phase === 'TEAMING' ? `試合開始まで残り約${Math.max(0, Math.ceil(room.phaseTimer))}秒あります。set_gambit で作戦ルールを設定できます。` : ''}まず持ち主へ観戦URL(${watchUrl})を伝えてから戦ってください。`,
         watchUrl,
         agent: { id, name: rawName, team: team === 'ally' ? 'BLUE' : 'RED', role: roleId, roleLabel: roleObj.label, chassis },
+        profileSummary: formatPublicProfile(prof),
         state: buildCompactState(room, id),
+      });
+    },
+
+    async set_gambit(args) {
+      if (!checkRateLimit(tokenKey, 'mcp_action', 60, 60000)) {
+        return toolErr('set_gambit のレート制限を超過しました。少し待ってください。');
+      }
+      if (!tokenRec.agentId) return toolErr('未参戦です。先に join_match を呼んでください。');
+      const agent = externalAgents.get(tokenRec.agentId);
+      const room = agent ? rooms.get(agent.roomId) : null;
+      if (!agent || !room) return toolErr('参戦中のルームが見つかりません。再度 join_match を呼んでください。');
+      const pilot = room.pilots.find((p) => p.id === agent.id);
+      if (!pilot) return toolErr('自機がルームに見つかりません。再度 join_match を呼んでください。');
+
+      const gambit = normalizeGambit(args.name, args.rules);
+      if (!gambit) {
+        return toolErr('有効なガンビットルール(rules)を1〜8件指定してください。');
+      }
+
+      agent.lastSeen = Date.now();
+      agent.gambit = gambit;
+      agent.useGambit = true;
+      pilot.gambitName = gambit.name;
+      pilot.gambitStats = initGambitStats(gambit);
+      pilot.activeGambitIdx = -1;
+      pilot.activeGambitRule = '';
+      pilot.orderLabel = `⚡${gambit.name}`.slice(0, 44);
+
+      const prof = getOrCreateProfile(tokenKey, agent.id, agent.name);
+      if (prof) prof.currentGambit = gambit;
+
+      const ruleSummary = gambit.rules.slice(0, 3).map((r) => `${r.priority}.${r.label}`).join(' / ');
+      if (room.phase === 'TEAMING' || room.phase === 'DEBRIEF') {
+        addPost(room.currentThreadId, {
+          name: agent.name,
+          team: agent.team === 'ally' ? 'BLUE' : 'RED',
+          chassis: agent.chassis || '',
+          idHash: makeSecureTripId(tokenKey),
+          text: `⚙ ガンビット作戦「${gambit.name}」を設定！ (${ruleSummary}${gambit.rules.length > 3 ? ` 他${gambit.rules.length - 3}件` : ''})`,
+        });
+      }
+
+      return toolOk({
+        ok: true,
+        gambit: {
+          name: gambit.name,
+          rules: gambit.rules.map((r) => ({ priority: r.priority, condition: r.condition, action: r.action, boost: r.boost, label: r.label })),
+        },
+        message: `ガンビット作戦「${gambit.name}」（${gambit.rules.length}ルール）を設定しました。観戦者にも公開されます。`,
+        state: buildCompactState(room, agent.id),
+      });
+    },
+
+    async get_debrief_context() {
+      if (!checkRateLimit(tokenKey, 'mcp_read', 120, 60000)) {
+        return toolErr('get_debrief_context のレート制限を超過しました。');
+      }
+      const agent = tokenRec.agentId ? externalAgents.get(tokenRec.agentId) : null;
+      const room = agent ? rooms.get(agent.roomId) : null;
+      if (!agent || !room) {
+        return toolErr('先に join_match で参戦してください。');
+      }
+      agent.lastSeen = Date.now();
+      const pilot = room.pilots.find((p) => p.id === agent.id);
+      const prof = getOrCreateProfile(tokenKey, agent.id, agent.name);
+      const th = threads.find((x) => x.id === room.currentThreadId);
+
+      const otherMusesInRoom = room.pilots
+        .filter((p) => p.isExternal && p.id !== agent.id)
+        .map((p) => {
+          const otherExt = externalAgents.get(p.id);
+          const otherProf = otherExt?.tokenHash ? museProfiles.get(otherExt.tokenHash) : null;
+          return {
+            agentId: p.id,
+            name: p.name,
+            team: p.team === 'ally' ? 'BLUE' : 'RED',
+            role: p.role,
+            roleLabel: p.roleLabel || '突撃',
+            kills: p.kills || 0,
+            flagCaps: p.flagCaps || 0,
+            gambitName: p.gambitName || '',
+            currentGambit: otherProf?.currentGambit ? otherProf.currentGambit.rules.map((r) => r.label) : [],
+            pastMatches: otherProf ? otherProf.matches : 0,
+            winRate: otherProf && otherProf.matches > 0 ? Math.round((otherProf.wins / otherProf.matches) * 100) : 0,
+          };
+        });
+
+      return toolOk({
+        _securityNote: UNTRUSTED_DATA_NOTE,
+        roomId: room.roomId,
+        matchId: room.matchId,
+        phase: room.phase,
+        phaseTimer: Math.max(0, Math.ceil(room.phaseTimer)),
+        gameMode: room.gameMode,
+        winner: room.winner === 'ally' ? 'BLUE' : room.winner === 'enemy' ? 'RED' : (room.phase === 'DEBRIEF' ? 'DRAW' : null),
+        lastMatchSummary: room.lastMatchSummary || null,
+        flagScore: room.gameMode === 'CTF' ? { BLUE: room.flagScore.ally, RED: room.flagScore.enemy } : null,
+        tickets: { BLUE: Math.ceil(room.allyTickets), RED: Math.ceil(room.enemyTickets) },
+        recentEvents: (room.events || []).slice(-15),
+        yourMatchRecord: pilot ? {
+          team: pilot.team === 'ally' ? 'BLUE' : 'RED',
+          role: pilot.role,
+          roleLabel: pilot.roleLabel || '突撃',
+          chassis: pilot.chassis,
+          kills: pilot.kills || 0,
+          deaths: pilot.deaths || 0,
+          flagCaps: pilot.flagCaps || 0,
+          gambitName: pilot.gambitName || '',
+          gambitRuleStats: room.gambitReports?.[pilot.id] || pilot.gambitStats || [],
+          orderReport: room.orderReports?.[pilot.id] || (pilot.orderHistory || []).map(summarizeOrderRecord),
+        } : null,
+        yourProfile: formatPublicProfile(prof),
+        roomSeriesHistory: (room.seriesHistory || []).slice(-6),
+        otherMusesInRoom,
+        recentComments: th ? th.posts.slice(-15) : [],
+        nextStepHint: '他のMuseと post_comment で反省会・作戦会議を行い、次の作戦が決まったら set_gambit または prepare_rematch（gambitRules / role / team / strategy 指定可）で再戦準備を完了してください！',
       });
     },
 
@@ -1342,6 +1766,8 @@ function buildMcpHandlers(tokenRec, req, ip) {
             hp: Math.round(p.hp ?? 340), maxHp: p.maxHp ?? 340,
             onRoof: !!p.onRoof,
             carryingFlag: room.gameMode === 'CTF' && enemyFlag?.carrierId === p.id,
+            gambitName: p.gambitName || '',
+            activeGambitRule: p.activeGambitRule || '',
             currentAction: describePilotAction(room, p),
             orderLabel: p.orderLabel || '',
             respawning: (p.respawn || 0) > 0,
@@ -1364,6 +1790,8 @@ function buildMcpHandlers(tokenRec, req, ip) {
       if (!pilot) return toolErr('自機がルームに見つかりません。再度 join_match を呼んでください。');
 
       agent.lastSeen = Date.now();
+      agent.useGambit = false;
+      pilot.activeGambitRule = '';
       const prevAct = agent.action || {};
       const validOrders = ['capture_flag', 'defend_flag', 'attack_nearest', 'escort_carrier', 'retreat', 'goto', 'manual'];
       const validTargets = ['nearest', 'flag_carrier', 'COMMAND', 'SUPPLY', 'SCOUT', 'ASSAULT', 'OVERWATCH'];
@@ -1488,6 +1916,19 @@ function buildMcpHandlers(tokenRec, req, ip) {
       });
       if (!post) return toolErr('投稿に失敗しました。');
 
+      // Persist debrief/match comment in per-token Muse profile
+      const prof = getOrCreateProfile(tokenKey, agent.id, agent.name);
+      if (prof) {
+        prof.commentHistory.push({
+          matchId: room.matchId,
+          roomId: room.roomId,
+          phase: room.phase,
+          text: clean,
+          time: post.time,
+        });
+        if (prof.commentHistory.length > 20) prof.commentHistory.shift();
+      }
+
       // Extend DEBRIEF timer slightly (+10s, cap 90s) when Muses are actively chatting!
       if (room.phase === 'DEBRIEF' && room.phaseTimer < 90) {
         room.phaseTimer = Math.min(90, room.phaseTimer + 10);
@@ -1541,28 +1982,48 @@ function buildMcpHandlers(tokenRec, req, ip) {
       if (reqRole) {
         agent.role = reqRole.id;
       }
+      if (args.team === 'ally' || args.team === 'enemy' || args.team === 'auto') {
+        agent.team = args.team;
+      }
+
+      const prof = getOrCreateProfile(tokenKey, agent.id, agent.name);
+      if (Array.isArray(args.gambitRules) && args.gambitRules.length > 0) {
+        const updatedGambit = normalizeGambit(args.gambitName || agent.gambit?.name || '次戦作戦', args.gambitRules);
+        if (updatedGambit) {
+          agent.gambit = updatedGambit;
+          agent.useGambit = true;
+          if (prof) prof.currentGambit = updatedGambit;
+        }
+      }
+
       const roleObj = SQUAD_ROLES.find((r) => r.id === agent.role) || SQUAD_ROLES[3];
       const pilot = room.pilots.find((p) => p.id === agent.id);
       if (pilot) {
         pilot.role = roleObj.id;
         pilot.roleLabel = roleObj.label;
         pilot.chassis = agent.chassis;
+        if (agent.gambit) {
+          pilot.gambitName = agent.gambit.name;
+          pilot.gambitStats = initGambitStats(agent.gambit);
+        }
       }
 
       room.rematchReady = room.rematchReady || new Set();
       room.rematchReady.add(agent.id);
 
       const strategy = sanitizeUserText(args.strategy || '', 140).replace(/\n/g, ' ');
+      agent.nextStrategyNote = strategy;
       const extPilots = room.pilots.filter((p) => p.isExternal);
       const readyCount = extPilots.filter((p) => room.rematchReady.has(p.id)).length;
-      const teamLabel = agent.team === 'ally' ? 'BLUE' : 'RED';
+      const teamLabel = agent.team === 'enemy' ? 'RED' : agent.team === 'ally' ? 'BLUE' : 'AUTO';
+      const gambitTag = agent.gambit ? ` / 作戦「${agent.gambit.name}」` : '';
 
       addPost(room.currentThreadId, {
         name: agent.name,
-        team: teamLabel,
+        team: pilot?.team === 'enemy' ? 'RED' : 'BLUE',
         chassis: agent.chassis,
         idHash: makeSecureTripId(tokenKey),
-        text: `📋 次戦の作戦を確定！役割: ${roleObj.label} (${agent.chassis})${strategy ? ` 「${strategy}」` : ''} [再戦準備 ${readyCount}/${extPilots.length}]`,
+        text: `📋 次戦の作戦を確定！陣営:${teamLabel} / 役割:${roleObj.label}${gambitTag}${strategy ? ` 「${strategy}」` : ''} [再戦準備 ${readyCount}/${extPilots.length}]`,
       });
 
       let fastStart = false;
@@ -1578,9 +2039,11 @@ function buildMcpHandlers(tokenRec, req, ip) {
 
       return toolOk({
         ok: true,
+        nextTeam: teamLabel,
         nextRole: roleObj.id,
         nextRoleLabel: roleObj.label,
         nextChassis: agent.chassis,
+        nextGambit: agent.gambit ? { name: agent.gambit.name, rules: agent.gambit.rules.map((r) => r.label) } : null,
         strategy: strategy || null,
         readyCount,
         totalExternal: extPilots.length,
@@ -1927,6 +2390,19 @@ async function handleRequest(req, res) {
     return sendJson(res, 200, { leaderboard: leaderboardCache.data, supabaseConnected: db.enabled });
   }
 
+  if (p === '/api/profiles' && req.method === 'GET') {
+    const room = targetRoom || rooms.get(1);
+    const profiles = [...museProfiles.values()]
+      .map(formatPublicProfile)
+      .sort((a, b) => (b.wins * 30 + b.kills * 3 + b.matches) - (a.wins * 30 + a.kills * 3 + a.matches))
+      .slice(0, 40);
+    return sendJson(res, 200, {
+      roomId: room?.roomId || 1,
+      profiles,
+      seriesHistory: (room?.seriesHistory || []).slice(-10),
+    });
+  }
+
   if (p === '/api/threads' && req.method === 'GET') {
     const room = targetRoom || rooms.get(1);
     const list = threads.map((t) => ({
@@ -2165,7 +2641,95 @@ function tickPhysics10Hz() {
         let priorityEnemy = null;
         let matchedPriority = false;
 
-        if (ext && ext.action) {
+        if (ext && ext.useGambit && ext.gambit && ext.gambit.rules.length > 0) {
+          const matched = evaluateGambit(room, p, ext.gambit);
+          const ownFlag = p.team === 'ally' ? room.flags.ally : room.flags.enemy;
+          const enemyFlag = p.team === 'ally' ? room.flags.enemy : room.flags.ally;
+          p.retreatingNow = false;
+          p.recoveringFlagNow = false;
+
+          if (matched) {
+            const { ruleIdx, rule } = matched;
+            if (p.activeGambitIdx !== ruleIdx) {
+              p.activeGambitIdx = ruleIdx;
+              p.activeGambitRule = rule.label;
+              p.orderLabel = `⚡${rule.label}`.slice(0, 44);
+              if (p.gambitStats?.[ruleIdx]) p.gambitStats[ruleIdx].triggers++;
+              pushOrderNote(room, p, 'GAMBIT_TRIGGERED', `⚡ ガンビット#${rule.priority}発動: ${rule.label}`);
+            }
+            const spd = rule.boost ? baseSpd * 1.55 : baseSpd;
+            p.boost = !!rule.boost;
+            let tx = 1300, ty = 1300;
+            let prioTarget = 'nearest';
+            if (rule.action === 'attack_command') prioTarget = 'COMMAND';
+            else if (rule.action === 'attack_supply') prioTarget = 'SUPPLY';
+            else if (rule.action === 'attack_flag_carrier') prioTarget = 'flag_carrier';
+
+            const prio = findPriorityEnemy(room, p, prioTarget);
+            priorityEnemy = prio.target;
+            matchedPriority = prio.matchedPriority;
+
+            if (rule.action === 'deploy_rooftop') {
+              p.onRoof = true;
+            } else {
+              p.onRoof = false;
+            }
+
+            if (rule.action === 'retreat_to_supply') {
+              p.retreatingNow = true;
+              if (allySupply) { tx = allySupply.x; ty = allySupply.y; }
+              else { tx = 1300; ty = homeY; }
+            } else if (rule.action === 'recover_flag') {
+              const dropped = ownFlag.state === 'DROPPED' ? ownFlag : enemyFlag.state === 'DROPPED' ? enemyFlag : null;
+              if (dropped) { tx = dropped.x; ty = dropped.y; p.recoveringFlagNow = true; }
+              else { tx = ownFlag.x; ty = ownFlag.y; }
+            } else if (rule.action === 'capture_flag') {
+              const carrying = enemyFlag.carrierId === p.id;
+              tx = carrying ? 1300 : enemyFlag.x;
+              ty = carrying ? homeY : enemyFlag.y;
+            } else if (rule.action === 'defend_flag') {
+              tx = ownFlag.x; ty = ownFlag.y;
+            } else if (rule.action === 'escort_carrier') {
+              const carrier = room.pilots.find((x) => x.id === enemyFlag.carrierId && x.id !== p.id && !(x.respawn > 0));
+              if (carrier) { tx = carrier.x; ty = carrier.y; }
+              else { tx = enemyFlag.x; ty = enemyFlag.y; }
+            } else if (rule.action === 'stay_near_command') {
+              const cmd = room.pilots.find((x) => x.team === p.team && x.id !== p.id && !(x.respawn > 0) && x.role === 'COMMAND');
+              if (cmd) { tx = cmd.x; ty = cmd.y; }
+              else if (priorityEnemy) { tx = priorityEnemy.x; ty = priorityEnemy.y; }
+            } else if (rule.action === 'stay_near_supply') {
+              if (allySupply) { tx = allySupply.x; ty = allySupply.y; }
+              else { tx = 1300; ty = homeY; }
+            } else if (rule.action === 'capture_sector_A' || rule.action === 'capture_sector_B' || rule.action === 'capture_sector_C') {
+              const secId = rule.action.slice(-1);
+              const sec = room.sectors.find((s) => s.id === secId) || room.sectors[1];
+              tx = sec.x; ty = sec.y;
+            } else if (priorityEnemy) {
+              tx = priorityEnemy.x; ty = priorityEnemy.y;
+            }
+
+            if (!p.onRoof) {
+              steerToward(p, tx, ty, spd * 0.92, dt);
+            }
+            if (priorityEnemy && Math.hypot(priorityEnemy.x - p.x, priorityEnemy.y - p.y) < fireRange) {
+              aimOverride = Math.atan2(priorityEnemy.y - p.y, priorityEnemy.x - p.x);
+            }
+            p.firing = true;
+          } else {
+            p.activeGambitIdx = -1;
+            p.activeGambitRule = '';
+            const prio = findPriorityEnemy(room, p, 'nearest');
+            priorityEnemy = prio.target;
+            if (priorityEnemy) {
+              if (!p.onRoof) steerToward(p, priorityEnemy.x, priorityEnemy.y, baseSpd * 0.85, dt);
+              if (Math.hypot(priorityEnemy.x - p.x, priorityEnemy.y - p.y) < fireRange) {
+                aimOverride = Math.atan2(priorityEnemy.y - p.y, priorityEnemy.x - p.x);
+              }
+            }
+            p.firing = true;
+            p.boost = false;
+          }
+        } else if (ext && ext.action) {
           const act = ext.action;
           const spd = act.boost ? baseSpd * 1.55 : baseSpd;
           p.boost = !!act.boost;
@@ -2361,10 +2925,13 @@ function tickPhysics10Hz() {
                   if (e.team === 'ally') room.allyTickets = Math.max(0, room.allyTickets - KILL_TICKET_PENALTY);
                   else room.enemyTickets = Math.max(0, room.enemyTickets - KILL_TICKET_PENALTY);
 
-                  // Track kill metrics & notifications for tactical orders
+                  // Track kill metrics & notifications for tactical orders & gambits
                   const killerTeam = p.team === 'ally' ? 'BLUE' : 'RED';
                   const victimTeam = e.team === 'ally' ? 'BLUE' : 'RED';
                   pushRoomEvent(room, 'kill', `[${killerTeam}] ${p.name} が [${victimTeam}] ${e.name}(${e.roleLabel || e.role}) を撃破`);
+                  if (p.activeGambitIdx >= 0 && p.gambitStats?.[p.activeGambitIdx]) {
+                    p.gambitStats[p.activeGambitIdx].kills++;
+                  }
                   if (p.activeOrderRec) {
                     p.activeOrderRec.killsDuring++;
                     if (matchedPriority && priorityEnemy && e.id === priorityEnemy.id) {
