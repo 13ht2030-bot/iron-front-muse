@@ -922,6 +922,8 @@ function formatPublicProfile(prof) {
   };
 }
 
+const CTF_ONLY_GAMBIT_ACTIONS = new Set(['capture_flag', 'defend_flag', 'recover_flag', 'escort_carrier']);
+
 function evaluateGambit(room, p, gambit) {
   if (!gambit || !Array.isArray(gambit.rules) || gambit.rules.length === 0) return null;
   const hpPct = (p.hp / Math.max(1, p.maxHp || 340)) * 100;
@@ -933,6 +935,8 @@ function evaluateGambit(room, p, gambit) {
 
   for (let i = 0; i < gambit.rules.length; i++) {
     const rule = gambit.rules[i];
+    // In CONQUEST mode there are no flags; skip CTF-only actions so lower-priority sector/combat rules or sector fallback can take over
+    if (room.gameMode !== 'CTF' && CTF_ONLY_GAMBIT_ACTIONS.has(rule.action)) continue;
     let matched = false;
     switch (rule.condition) {
       case 'hp_below_30': matched = hpPct <= 30; break;
@@ -1415,59 +1419,7 @@ function tickRoom1Hz(room) {
       }
     }
 
-    if (room.gameMode === 'CTF') {
-      for (const flagSide of ['ally', 'enemy']) {
-        const f = room.flags[flagSide];
-        const attackerTeam = flagSide === 'ally' ? 'enemy' : 'ally';
-        const attackerLabel = attackerTeam === 'ally' ? 'BLUE' : 'RED';
-        const homeY = attackerTeam === 'ally' ? ALLY_HOME_Y : ENEMY_HOME_Y;
-        if (f.state === 'CARRIED') {
-          const carrier = room.pilots.find((x) => x.id === f.carrierId);
-          if (!carrier || carrier.respawn > 0) {
-            f.state = 'DROPPED';
-            f.carrierId = null;
-          } else {
-            f.x = clampCoord(carrier.x); f.y = clampCoord(carrier.y);
-            if (Math.hypot(f.x - MAP_CENTER, f.y - homeY) < 165) {
-              room.flagScore[attackerTeam]++;
-              carrier.flagCaps = (carrier.flagCaps || 0) + 1;
-              if (carrier.activeOrderRec) carrier.activeOrderRec.flagCapsDuring++;
-              if (carrier.activeGambitIdx >= 0 && carrier.gambitStats?.[carrier.activeGambitIdx]) {
-                carrier.gambitStats[carrier.activeGambitIdx].flagCaps++;
-              }
-              pushOrderNote(room, carrier, 'FLAG_CAPTURED', `🚩 敵フラッグを持ち帰り得点！（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
-              pushRoomEvent(room, 'flag_score', `[${attackerLabel}] ${carrier.name} が旗を持ち帰り得点（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
-              if (attackerTeam === 'ally') {
-                room.allyTickets = Math.min(room.maxTickets, room.allyTickets + 120);
-                room.enemyTickets = Math.max(0, room.enemyTickets - 120);
-              } else {
-                room.enemyTickets = Math.min(room.maxTickets, room.enemyTickets + 120);
-                room.allyTickets = Math.max(0, room.allyTickets - 120);
-              }
-              f.state = 'HOME'; f.carrierId = null;
-              f.x = MAP_CENTER; f.y = flagSide === 'ally' ? ALLY_HOME_Y : ENEMY_HOME_Y;
-              addPost(room.currentThreadId, {
-                name: 'システム実況Bot ★', team: 'SYS', chassis: 'CTF', idHash: 'SYS-HOST',
-                text: `🚩 [${attackerLabel}] ${carrier.name} が敵フラッグを持ち帰り得点！（BLUE ${room.flagScore.ally} - ${room.flagScore.enemy} RED / チケット+120）`,
-              });
-            }
-          }
-        } else {
-          const grabber = room.pilots.find(
-            (x) => x.team === attackerTeam && !(x.respawn > 0) && Math.hypot(x.x - f.x, x.y - f.y) < 160
-          );
-          if (grabber) {
-            f.state = 'CARRIED'; f.carrierId = grabber.id;
-            pushOrderNote(room, grabber, 'FLAG_PICKED_UP', '🚩 敵フラッグを奪取！自陣HQへ帰還中');
-            pushRoomEvent(room, 'flag_pickup', `[${attackerLabel}] ${grabber.name} が敵フラッグを奪取`);
-            addPost(room.currentThreadId, {
-              name: 'システム実況Bot ★', team: 'SYS', chassis: 'CTF', idHash: 'SYS-HOST',
-              text: `🚩 [${attackerLabel}] ${grabber.name} が敵陣のフラッグを奪取しました！`,
-            });
-          }
-        }
-      }
-    }
+    updateCtfFlags(room);
 
     const ctfWon = room.gameMode === 'CTF' && (room.flagScore.ally >= room.flagWinTarget || room.flagScore.enemy >= room.flagWinTarget);
     if (ctfWon || room.phaseTimer <= 0 || room.allyTickets <= 0 || room.enemyTickets <= 0) startDebriefPhase(room);
@@ -1482,6 +1434,88 @@ function tickRoom1Hz(room) {
       });
     }
     if (room.phaseTimer <= 0) startTeamingPhase(room).catch(() => {});
+  }
+}
+
+function updateCtfFlags(room) {
+  if (!room || room.phase !== 'BATTLE' || room.gameMode !== 'CTF') return;
+  for (const flagSide of ['ally', 'enemy']) {
+    const f = room.flags[flagSide];
+    const attackerTeam = flagSide === 'ally' ? 'enemy' : 'ally';
+    const attackerLabel = attackerTeam === 'ally' ? 'BLUE' : 'RED';
+    const defenderLabel = flagSide === 'ally' ? 'BLUE' : 'RED';
+    const homeY = attackerTeam === 'ally' ? ALLY_HOME_Y : ENEMY_HOME_Y;
+    const ownHomeY = flagSide === 'ally' ? ALLY_HOME_Y : ENEMY_HOME_Y;
+
+    if (f.state === 'CARRIED') {
+      const carrier = room.pilots.find((x) => x.id === f.carrierId);
+      if (!carrier || carrier.respawn > 0) {
+        f.state = 'DROPPED';
+        f.carrierId = null;
+      } else {
+        f.x = clampCoord(carrier.x);
+        f.y = clampCoord(carrier.y);
+        if (Math.hypot(f.x - MAP_CENTER, f.y - homeY) < 165) {
+          room.flagScore[attackerTeam]++;
+          carrier.flagCaps = (carrier.flagCaps || 0) + 1;
+          if (carrier.activeOrderRec) carrier.activeOrderRec.flagCapsDuring++;
+          if (carrier.activeGambitIdx >= 0 && carrier.gambitStats?.[carrier.activeGambitIdx]) {
+            carrier.gambitStats[carrier.activeGambitIdx].flagCaps++;
+          }
+          pushOrderNote(room, carrier, 'FLAG_CAPTURED', `🚩 敵フラッグを持ち帰り得点！（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
+          pushRoomEvent(room, 'flag_score', `[${attackerLabel}] ${carrier.name} が旗を持ち帰り得点（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
+          if (attackerTeam === 'ally') {
+            room.allyTickets = Math.min(room.maxTickets, room.allyTickets + 120);
+            room.enemyTickets = Math.max(0, room.enemyTickets - 120);
+          } else {
+            room.enemyTickets = Math.min(room.maxTickets, room.enemyTickets + 120);
+            room.allyTickets = Math.max(0, room.allyTickets - 120);
+          }
+          f.state = 'HOME';
+          f.carrierId = null;
+          f.x = MAP_CENTER;
+          f.y = ownHomeY;
+          addPost(room.currentThreadId, {
+            name: 'システム実況Bot ★', team: 'SYS', chassis: 'CTF', idHash: 'SYS-HOST',
+            text: `🚩 [${attackerLabel}] ${carrier.name} が敵フラッグを持ち帰り得点！（BLUE ${room.flagScore.ally} - ${room.flagScore.enemy} RED / チケット+120）`,
+          });
+        }
+      }
+    } else {
+      // If flag is DROPPED, a living defender within 160m can return it to HQ!
+      if (f.state === 'DROPPED') {
+        const returner = room.pilots.find(
+          (x) => x.team === flagSide && !(x.respawn > 0) && Math.hypot(x.x - f.x, x.y - f.y) < 160
+        );
+        if (returner) {
+          f.state = 'HOME';
+          f.carrierId = null;
+          f.x = MAP_CENTER;
+          f.y = ownHomeY;
+          pushOrderNote(room, returner, 'FLAG_RETURNED', `🛡 自陣フラッグを回収・HQへ帰還させました！`);
+          pushRoomEvent(room, 'flag_return', `[${defenderLabel}] ${returner.name} が落下した自陣旗を回収`);
+          addPost(room.currentThreadId, {
+            name: 'システム実況Bot ★', team: 'SYS', chassis: 'CTF', idHash: 'SYS-HOST',
+            text: `🛡 [${defenderLabel}] ${returner.name} が落下した自陣フラッグを回収しました！`,
+          });
+          continue;
+        }
+      }
+
+      const grabber = room.pilots.find(
+        (x) => x.team === attackerTeam && !(x.respawn > 0) && Math.hypot(x.x - f.x, x.y - f.y) < 160
+      );
+      if (grabber) {
+        f.state = 'CARRIED';
+        f.carrierId = grabber.id;
+        pushOrderNote(room, grabber, 'FLAG_PICKED_UP', '🚩 敵フラッグを奪取！自陣HQへ帰還中');
+        pushRoomEvent(room, 'flag_pickup', `[${attackerLabel}] ${grabber.name} が敵フラッグを奪取`);
+        addPost(room.currentThreadId, {
+          name: 'システム実況Bot ★', team: 'SYS', chassis: 'CTF', idHash: 'SYS-HOST',
+          text: `🚩 [${attackerLabel}] ${grabber.name} が敵陣のフラッグを奪取しました！`,
+        });
+      }
+    }
   }
 }
 
@@ -2142,8 +2176,15 @@ function buildMcpHandlers(tokenRec, req, ip) {
         });
       }
 
+      const hasCtfOnlyRules = gambit.rules.some((r) => CTF_ONLY_GAMBIT_ACTIONS.has(r.action));
+      const modeWarning = (room.gameMode !== 'CTF' && hasCtfOnlyRules)
+        ? `⚠ 現在の試合は「制圧戦(CONQUEST)」のためフラッグは存在しません。旗系ルール（capture_flag等）は自動スキップされ、下位ルールまたは拠点A/B/C制圧へ自動切替されます。`
+        : null;
+
       return toolOk({
         ok: true,
+        gameMode: room.gameMode,
+        modeWarning,
         gambit: {
           name: gambit.name,
           rules: gambit.rules.map((r) => ({ priority: r.priority, condition: r.condition, action: r.action, boost: r.boost, waypoint: r.waypoint || null, label: r.label })),
@@ -2375,8 +2416,14 @@ function buildMcpHandlers(tokenRec, req, ip) {
         pilot.upgrades.push(appliedUpgrade);
       }
 
+      const modeWarning = (room.gameMode !== 'CTF' && CTF_ONLY_GAMBIT_ACTIONS.has(order))
+        ? `⚠ 現在の試合は「制圧戦(CONQUEST)」のためフラッグは存在しません。${order} は拠点A/B/Cの制圧行動へ自動切替されます。`
+        : null;
+
       return toolOk({
         ok: true,
+        gameMode: room.gameMode,
+        modeWarning,
         appliedOrder: order,
         orderLabel: pilot.orderLabel,
         onRoof: !!pilot.onRoof,
@@ -3628,7 +3675,9 @@ function tickPhysics10Hz() {
               tx = ret.x; ty = ret.y;
               p.actionReason = ret.reason;
             } else if (rule.action === 'recover_flag') {
-              const dropped = ownFlag.state === 'DROPPED' ? ownFlag : enemyFlag.state === 'DROPPED' ? enemyFlag : null;
+              const dropped = room.gameMode === 'CTF'
+                ? (ownFlag.state === 'DROPPED' ? ownFlag : enemyFlag.state === 'DROPPED' ? enemyFlag : null)
+                : null;
               if (dropped) {
                 tx = dropped.x; ty = dropped.y; p.recoveringFlagNow = true;
                 p.actionReason = `🚩落下旗を回収へ急行（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
@@ -3637,13 +3686,34 @@ function tickPhysics10Hz() {
                 tx = fb.x; ty = fb.y; p.actionReason = fb.reason;
               }
             } else if (rule.action === 'capture_flag') {
-              tx = enemyFlag.x; ty = enemyFlag.y;
-              p.actionReason = `🚩敵フラッグ奪取へ前進（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+              if (room.gameMode !== 'CTF') {
+                const fb = chooseFallbackObjective(room, p, homeY);
+                tx = fb.x; ty = fb.y; p.actionReason = `⚔制圧戦(旗なし)→${fb.reason}`;
+              } else if (enemyFlag.state === 'CARRIED' && enemyFlag.carrierId && enemyFlag.carrierId !== p.id) {
+                const allyCarrier = room.pilots.find((x) => x.id === enemyFlag.carrierId && !(x.respawn > 0));
+                if (allyCarrier) {
+                  tx = allyCarrier.x; ty = allyCarrier.y;
+                  p.actionReason = `🛡敵旗運搬中の味方(${allyCarrier.name})を護衛（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+                } else {
+                  tx = enemyFlag.x; ty = enemyFlag.y;
+                  p.actionReason = `🚩敵フラッグ奪取へ前進（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+                }
+              } else {
+                tx = enemyFlag.x; ty = enemyFlag.y;
+                p.actionReason = `🚩敵フラッグ奪取へ前進（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+              }
             } else if (rule.action === 'defend_flag') {
-              tx = ownFlag.x; ty = ownFlag.y;
-              p.actionReason = `🛡自陣フラッグを防衛中（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+              if (room.gameMode !== 'CTF') {
+                const fb = chooseFallbackObjective(room, p, homeY);
+                tx = fb.x; ty = fb.y; p.actionReason = `⚔制圧戦(旗なし)→${fb.reason}`;
+              } else {
+                tx = ownFlag.x; ty = ownFlag.y;
+                p.actionReason = `🛡自陣フラッグを防衛中（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+              }
             } else if (rule.action === 'escort_carrier') {
-              const carrier = room.pilots.find((x) => x.id === enemyFlag.carrierId && x.id !== p.id && !(x.respawn > 0));
+              const carrier = room.gameMode === 'CTF'
+                ? room.pilots.find((x) => x.id === enemyFlag.carrierId && x.id !== p.id && !(x.respawn > 0))
+                : null;
               if (carrier) {
                 tx = carrier.x; ty = carrier.y;
                 p.actionReason = `🛡旗運搬中の味方(${carrier.name})を護衛（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
@@ -3709,11 +3779,16 @@ function tickPhysics10Hz() {
             // No gambit rule matched -> meaningful default objective (never idle!)
             p.activeGambitIdx = -1;
             p.activeGambitRule = '';
+            p.onRoof = false;
+            if (room.gameMode !== 'CTF' && !p.conquestFallbackNoted && ext.gambit.rules.some((r) => CTF_ONLY_GAMBIT_ACTIONS.has(r.action))) {
+              p.conquestFallbackNoted = true;
+              pushOrderNote(room, p, 'MODE_CONQUEST_NO_FLAG', '⚔ 本試合は制圧戦(CONQUEST)のため旗は存在しません。拠点A/B/C制圧へ自動切替しました');
+            }
             const prio = findPriorityEnemy(room, p, 'nearest', fireRange);
             priorityEnemy = prio.target;
             const fb = chooseFallbackObjective(room, p, homeY);
             p.actionReason = fb.reason;
-            if (!p.onRoof) steerToward(room, p, fb.x, fb.y, baseSpd * 0.88, dt, { isEmergency: false });
+            steerToward(room, p, fb.x, fb.y, baseSpd * 0.88, dt, { isEmergency: false });
             if (priorityEnemy && Math.hypot(priorityEnemy.x - p.x, priorityEnemy.y - p.y) < fireRange) {
               aimOverride = Math.atan2(priorityEnemy.y - p.y, priorityEnemy.x - p.x);
             }
@@ -3810,13 +3885,38 @@ function tickPhysics10Hz() {
                 tx = fb.x; ty = fb.y; p.actionReason = fb.reason;
               }
             } else if (act.order === 'capture_flag') {
-              tx = enemyFlag.x; ty = enemyFlag.y;
-              p.actionReason = `🚩敵フラッグ奪取へ前進（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+              if (room.gameMode !== 'CTF') {
+                if (!p.conquestFallbackNoted) {
+                  p.conquestFallbackNoted = true;
+                  pushOrderNote(room, p, 'MODE_CONQUEST_NO_FLAG', '⚔ 本試合は制圧戦(CONQUEST)のため旗は存在しません。拠点A/B/C制圧へ自動切替しました');
+                }
+                const fb = chooseFallbackObjective(room, p, homeY);
+                tx = fb.x; ty = fb.y; p.actionReason = `⚔制圧戦(旗なし)→${fb.reason}`;
+              } else if (enemyFlag.state === 'CARRIED' && enemyFlag.carrierId && enemyFlag.carrierId !== p.id) {
+                const allyCarrier = room.pilots.find((x) => x.id === enemyFlag.carrierId && !(x.respawn > 0));
+                if (allyCarrier) {
+                  tx = allyCarrier.x; ty = allyCarrier.y;
+                  p.actionReason = `🛡敵旗運搬中の味方(${allyCarrier.name})を護衛（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+                } else {
+                  tx = enemyFlag.x; ty = enemyFlag.y;
+                  p.actionReason = `🚩敵フラッグ奪取へ前進（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+                }
+              } else {
+                tx = enemyFlag.x; ty = enemyFlag.y;
+                p.actionReason = `🚩敵フラッグ奪取へ前進（距離${Math.round(Math.hypot(tx - p.x, ty - p.y))}m）`;
+              }
             } else if (act.order === 'defend_flag') {
-              tx = ownFlag.x; ty = ownFlag.y;
-              p.actionReason = `🛡自陣フラッグを防衛中`;
+              if (room.gameMode !== 'CTF') {
+                const fb = chooseFallbackObjective(room, p, homeY);
+                tx = fb.x; ty = fb.y; p.actionReason = `⚔制圧戦(旗なし)→${fb.reason}`;
+              } else {
+                tx = ownFlag.x; ty = ownFlag.y;
+                p.actionReason = `🛡自陣フラッグを防衛中`;
+              }
             } else if (act.order === 'escort_carrier') {
-              const carrier = room.pilots.find((x) => x.id === enemyFlag.carrierId && !(x.respawn > 0));
+              const carrier = room.gameMode === 'CTF'
+                ? room.pilots.find((x) => x.id === enemyFlag.carrierId && !(x.respawn > 0))
+                : null;
               if (carrier) { tx = carrier.x; ty = carrier.y; p.actionReason = `🛡旗運搬機(${carrier.name})を護衛中`; }
               else { const fb = chooseFallbackObjective(room, p, homeY); tx = fb.x; ty = fb.y; p.actionReason = fb.reason; }
             } else if (act.order === 'retreat') {
@@ -3952,13 +4052,7 @@ function tickPhysics10Hz() {
       }
 
       if (room.gameMode === 'CTF') {
-        for (const side of ['ally', 'enemy']) {
-          const f = room.flags[side];
-          if (f.state === 'CARRIED' && f.carrierId) {
-            const c = room.pilots.find((x) => x.id === f.carrierId);
-            if (c && !(c.respawn > 0)) { f.x = c.x; f.y = c.y; }
-          }
-        }
+        updateCtfFlags(room);
       }
     }
   }
