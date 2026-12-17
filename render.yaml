@@ -9,8 +9,12 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: 8765
-      - key: MUSE_API_KEY
-        sync: false
+      - key: PUBLIC_BASE_URL
+        value: https://iron-front.puglet.dev
+      - key: ALLOWED_ORIGIN
+        value: https://iron-front.puglet.dev
+      - key: TRUST_PROXY_HOPS
+        value: "2"
       - key: ADMIN_API_KEY
         sync: false
       - key: SUPABASE_URL
