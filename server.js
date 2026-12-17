@@ -455,12 +455,143 @@ function clampCoord(v) {
   return Math.max(MAP_MIN, Math.min(MAP_MAX, Number.isFinite(v) ? v : MAP_CENTER));
 }
 
+const TANK_RADIUS = 20;
+
 function makeInitialSectors() {
   return [
     { id: 'A', x: 380, y: MAP_CENTER, owner: 'neutral', progress: 0 },
     { id: 'B', x: MAP_CENTER, y: MAP_CENTER, owner: 'neutral', progress: 0 },
     { id: 'C', x: WORLD_SIZE - 380, y: MAP_CENTER, owner: 'neutral', progress: 0 },
   ];
+}
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Mirrors src/mapGen.js generateOperation() PRNG sequence so server colliders match 3D rendered buildings/obstacles exactly
+function generateMapColliders(seed, mapType, forceClear = false) {
+  const rng = mulberry32(seed);
+  const isDesert = mapType === 'DESERT';
+  if (!forceClear) rng(); // weather draw
+  rng(); // directive draw
+
+  const sectors = [
+    { x: 380, y: MAP_CENTER, radius: 120 },
+    { x: MAP_CENTER, y: MAP_CENTER, radius: 130 },
+    { x: WORLD_SIZE - 380, y: MAP_CENTER, radius: 120 },
+  ];
+  const allyHQ = { x: MAP_CENTER, y: ALLY_HOME_Y };
+  const enemyHQ = { x: MAP_CENTER, y: ENEMY_HOME_Y };
+  const vRoads = [380, MAP_CENTER, WORLD_SIZE - 380];
+  const hRoads = [470, MAP_CENTER, WORLD_SIZE - 470];
+
+  const styles = isDesert
+    ? [{ radius: 44 }, { radius: 48 }, { radius: 46 }]
+    : [{ radius: 60 }, { radius: 54 }, { radius: 48 }];
+
+  const buildings = [];
+  const obstacles = [];
+
+  const isBlocked = (x, y, pad = 34) => {
+    if (x < 110 || x > WORLD_SIZE - 110 || y < 180 || y > WORLD_SIZE - 180) return true;
+    if (Math.hypot(x - allyHQ.x, y - allyHQ.y) < 205) return true;
+    if (Math.hypot(x - enemyHQ.x, y - enemyHQ.y) < 205) return true;
+    for (const s of sectors) if (Math.hypot(x - s.x, y - s.y) < s.radius + 14) return true;
+    for (const rx of vRoads) if (Math.abs(x - rx) < 74) return true;
+    for (const ry of hRoads) if (Math.abs(y - ry) < 74) return true;
+    for (const b of buildings) if (Math.hypot(x - b.x, y - b.y) < b.radius + pad) return true;
+    return false;
+  };
+
+  const step = isDesert ? 185 : 148;
+  const skipProb = isDesert ? 0.30 : 0.08;
+  for (let gy = 220; gy <= MAP_CENTER - 40; gy += step) {
+    for (let gx = 135; gx <= WORLD_SIZE - 135; gx += step) {
+      if (rng() < skipProb) continue;
+      const x = gx + (rng() - 0.5) * 22;
+      const y = gy + (rng() - 0.5) * 22;
+      const st = styles[Math.floor(rng() * styles.length)];
+      rng(); // angle draw
+      for (const [bx, by] of [[x, y], [WORLD_SIZE - x, WORLD_SIZE - y]]) {
+        if (isBlocked(bx, by, 38)) continue;
+        buildings.push({ x: bx, y: by, radius: st.radius, isBuilding: true });
+      }
+    }
+  }
+
+  const addObs = (x, y, isBarricade) => {
+    if (Math.hypot(x - allyHQ.x, y - allyHQ.y) < 145 || Math.hypot(x - enemyHQ.x, y - enemyHQ.y) < 145) return;
+    for (const b of buildings) if (Math.hypot(x - b.x, y - b.y) < b.radius + 36) return;
+    for (const o of obstacles) if (Math.hypot(x - o.x, y - o.y) < 62) return;
+    obstacles.push({ x, y, radius: isBarricade ? 24 : 22, isBuilding: false });
+  };
+
+  for (const rx of vRoads) {
+    for (const yPos of [560, WORLD_SIZE - 560]) {
+      const side = rx < MAP_CENTER ? 24 : -24;
+      addObs(rx + side, yPos, true);
+    }
+  }
+  for (const baseY of [385, WORLD_SIZE - 385]) {
+    addObs(MAP_CENTER - 115, baseY, true);
+    addObs(MAP_CENTER + 115, baseY, true);
+  }
+  const rockCount = isDesert ? 10 : 5;
+  for (let i = 0; i < rockCount; i++) {
+    const x = 180 + rng() * (WORLD_SIZE - 360);
+    const y = 320 + rng() * (MAP_CENTER - 380);
+    let nearRoad = false;
+    for (const rx of vRoads) if (Math.abs(x - rx) < 68) nearRoad = true;
+    for (const ry of hRoads) if (Math.abs(y - ry) < 68) nearRoad = true;
+    if (nearRoad) continue;
+    rng(); // angle draw
+    addObs(x, y, false);
+    addObs(WORLD_SIZE - x, WORLD_SIZE - y, false);
+  }
+
+  return [...buildings, ...obstacles];
+}
+
+function resolveObstacleCollisions(room, p) {
+  if (!room.colliders || room.colliders.length === 0 || p.onRoof) return;
+  for (let pass = 0; pass < 2; pass++) {
+    for (const c of room.colliders) {
+      const minD = c.radius + TANK_RADIUS;
+      const dx = p.x - c.x;
+      const dy = p.y - c.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < minD) {
+        const nx = dist > 0.001 ? dx / dist : 1;
+        const ny = dist > 0.001 ? dy / dist : 0;
+        p.x = clampCoord(c.x + nx * (minD + 0.5));
+        p.y = clampCoord(c.y + ny * (minD + 0.5));
+      }
+    }
+  }
+}
+
+function hasLineOfSight(room, x1, y1, x2, y2) {
+  if (!room.colliders || room.colliders.length === 0) return true;
+  const vx = x2 - x1;
+  const vy = y2 - y1;
+  const lenSq = vx * vx + vy * vy;
+  if (lenSq < 1) return true;
+  for (const c of room.colliders) {
+    if (!c.isBuilding) continue;
+    const t = Math.max(0, Math.min(1, ((c.x - x1) * vx + (c.y - y1) * vy) / lenSq));
+    const px = x1 + vx * t;
+    const py = y1 + vy * t;
+    if (Math.hypot(c.x - px, c.y - py) < c.radius * 0.84) return false;
+  }
+  return true;
 }
 
 // === Stable muse_id Persistent Profiles (decoupled from entry tokens) & Gambit Strategy Engine ===
@@ -854,6 +985,7 @@ function createRoomObject(roomId) {
       enemy: { x: MAP_CENTER, y: ENEMY_HOME_Y, state: 'HOME', carrierId: null },
     },
     sectors: makeInitialSectors(),
+    colliders: generateMapColliders(42001, 'URBAN', true),
     pilots: [],
     events: [],
     seriesHistory: [],
@@ -920,6 +1052,7 @@ async function startTeamingPhase(room) {
     enemy: { x: MAP_CENTER, y: ENEMY_HOME_Y, state: 'HOME', carrierId: null },
   };
   room.sectors = makeInitialSectors();
+  room.colliders = generateMapColliders(room.seed, room.mapType, room.weather === 'CLEAR');
   room.events = [];
   room.oobCount = 0;
   room.winner = null;
@@ -2208,7 +2341,7 @@ function buildMcpHandlers(tokenRec, req, ip) {
         pilot.pendingLevelUp--;
         pilot.upgrades = pilot.upgrades || [];
         if (choice === 1) { pilot.dmgBonus = (pilot.dmgBonus || 0) + 0.18; appliedUpgrade = '1:火力強化(+18%)'; }
-        else if (choice === 2) { pilot.maxHp = (pilot.maxHp || 340) + 80; pilot.hp = Math.min(pilot.maxHp, (pilot.hp || 340) + 120); appliedUpgrade = '2:装甲強化(+80HP＆回復)'; }
+        else if (choice === 2) { pilot.maxHp = (pilot.maxHp || 950) + 200; pilot.hp = Math.min(pilot.maxHp, (pilot.hp || 950) + 300); appliedUpgrade = '2:装甲強化(+200HP＆回復)'; }
         else { pilot.spdBonus = (pilot.spdBonus || 0) + 0.18; appliedUpgrade = '3:機動強化(+18%速度)'; }
         pilot.upgrades.push(appliedUpgrade);
       }
@@ -3067,6 +3200,7 @@ function enforceBounds(room, p, rawX, rawY) {
   }
   p.x = clampCoord(rawX);
   p.y = clampCoord(rawY);
+  resolveObstacleCollisions(room, p);
 }
 
 function steerToward(room, p, rawTx, rawTy, spd, dt, { isEmergency = false } = {}) {
@@ -3108,11 +3242,33 @@ function steerToward(room, p, rawTx, rawTy, spd, dt, { isEmergency = false } = {
     if (p.y < MAP_MIN + margin) pushY += (MAP_MIN + margin - p.y) / margin;
     if (p.y > MAP_MAX - margin) pushY -= (p.y - (MAP_MAX - margin)) / margin;
 
-    const fx = vx + pushX * 0.9;
-    const fy = vy + pushY * 0.9;
+    // Smooth obstacle-avoidance (repulsive + tangential slide) around buildings, barricades & rocks
+    if (room.colliders && room.colliders.length > 0 && !p.onRoof) {
+      for (const c of room.colliders) {
+        const avoidR = c.radius + TANK_RADIUS + 46;
+        const ox = p.x - c.x;
+        const oy = p.y - c.y;
+        const od = Math.hypot(ox, oy);
+        if (od < avoidR && od > 0.01) {
+          const strength = (avoidR - od) / avoidR;
+          const nx = ox / od;
+          const ny = oy / od;
+          // Push outward + slide tangentially toward goal side so tank curves cleanly around corners
+          const cross = nx * vy - ny * vx;
+          const tangSign = cross >= 0 ? 1 : -1;
+          const txSlide = -ny * tangSign;
+          const tySlide = nx * tangSign;
+          pushX += (nx * 1.45 + txSlide * 1.15) * strength;
+          pushY += (ny * 1.45 + tySlide * 1.15) * strength;
+        }
+      }
+    }
+
+    const fx = vx + pushX * 0.95;
+    const fy = vy + pushY * 0.95;
     const desired = Math.atan2(fy, fx);
     const diff = normAngle(desired - (p.angle || 0));
-    p.angle = normAngle((p.angle || 0) + Math.max(-2.8 * dt, Math.min(2.8 * dt, diff)));
+    p.angle = normAngle((p.angle || 0) + Math.max(-3.1 * dt, Math.min(3.1 * dt, diff)));
 
     const stepDist = Math.min(dist, spd * dt);
     const nextX = p.x + Math.cos(p.angle) * stepDist;
@@ -3266,7 +3422,7 @@ function tickPhysics10Hz() {
     if (room.phase === 'BATTLE') {
       room.simTime = (room.simTime || 0) + dt;
       for (const p of room.pilots) {
-        if (p.maxHp == null) { p.maxHp = p.chassis === 'bastion_heavy' ? 520 : p.chassis === 'viper_recon' ? 270 : 340; p.hp = p.maxHp; }
+        if (p.maxHp == null) { p.maxHp = p.chassis === 'bastion_heavy' ? 1400 : p.chassis === 'viper_recon' ? 760 : 950; p.hp = p.maxHp; }
         if (p.respawn > 0) {
           p.respawn -= dt;
           p.firing = false;
@@ -3282,6 +3438,7 @@ function tickPhysics10Hz() {
             p.y = p.team === 'ally' ? ALLY_SPAWN_Y : ENEMY_SPAWN_Y;
             p.angle = p.team === 'ally' ? -Math.PI / 2 : Math.PI / 2;
             p.lastGoalAngle = undefined;
+            resolveObstacleCollisions(room, p);
           }
           continue;
         }
@@ -3290,10 +3447,10 @@ function tickPhysics10Hz() {
         const homeY = p.team === 'ally' ? ALLY_HOME_Y : ENEMY_HOME_Y;
         const allySupply = room.pilots.find((a) => a.team === p.team && a.id !== p.id && !(a.respawn > 0) && a.role === 'SUPPLY');
         if (p.hp < p.maxHp) {
-          const nearSupply = allySupply && Math.hypot(allySupply.x - p.x, allySupply.y - p.y) < 190;
-          const nearHome = p.retreatingNow && Math.hypot(MAP_CENTER - p.x, homeY - p.y) < 220;
+          const nearSupply = allySupply && Math.hypot(allySupply.x - p.x, allySupply.y - p.y) < 200;
+          const nearHome = p.retreatingNow && Math.hypot(MAP_CENTER - p.x, homeY - p.y) < 230;
           if (nearSupply || nearHome) {
-            p.hp = Math.min(p.maxHp, p.hp + 18 * dt);
+            p.hp = Math.min(p.maxHp, p.hp + 55 * dt);
           }
         }
 
@@ -3301,7 +3458,7 @@ function tickPhysics10Hz() {
         const baseSpd = getUnitBaseSpeed(p);
         let aimOverride = null;
         const fireRange = p.onRoof ? 490 : 360;
-        const shotDmg = Math.round((p.onRoof ? 62 : 48) * (1 + (p.dmgBonus || 0)));
+        const shotDmg = Math.round((p.onRoof ? 50 : 38) * (1 + (p.dmgBonus || 0)));
         let priorityEnemy = null;
         let matchedPriority = false;
 
@@ -3647,7 +3804,7 @@ function tickPhysics10Hz() {
 
         p.fireCd = Math.max(0, (p.fireCd || 0) - dt);
         if (p.firing && p.fireCd <= 0) {
-          p.fireCd = 0.45;
+          p.fireCd = 0.75;
           // Prioritize shooting priorityEnemy first if in range & cone
           const candidates = room.pilots.filter((e) => e.team !== p.team && !(e.respawn > 0));
           if (priorityEnemy) {
@@ -3663,7 +3820,9 @@ function tickPhysics10Hz() {
               while (adiff > Math.PI) adiff -= Math.PI * 2;
               while (adiff < -Math.PI) adiff += Math.PI * 2;
               if (Math.abs(adiff) < (p.isExternal ? 0.55 : 0.38)) {
-                e.hp = (e.hp ?? 340) - shotDmg;
+                // Solid buildings block ground-to-ground line of sight (rooftop units shoot over cover!)
+                if (!p.onRoof && !e.onRoof && !hasLineOfSight(room, p.x, p.y, e.x, e.y)) continue;
+                e.hp = (e.hp ?? e.maxHp ?? 950) - shotDmg;
                 if (e.hp <= 0) {
                   e.hp = 0;
                   e.respawn = 4.0;
