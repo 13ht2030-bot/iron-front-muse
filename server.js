@@ -185,11 +185,26 @@ function resolveBearerToken(req) {
   return '';
 }
 
-function authenticateMuseToken(req) {
+async function authenticateMuseToken(req) {
   const raw = resolveBearerToken(req);
   if (!raw) return null;
   const th = hashToken(raw);
-  const rec = museTokens.get(th);
+  let rec = museTokens.get(th);
+  if (!rec && db.enabled) {
+    // On-demand DB lookup prevents false 401s during Render Free cold starts before background hydration completes
+    const row = await db.findActiveToken(th);
+    if (row) {
+      rec = {
+        tokenHash: row.token_hash,
+        agentId: row.agent_id || null,
+        agentName: row.agent_name || null,
+        createdAt: new Date(row.created_at).getTime() || Date.now(),
+        lastUsedAt: Date.now(),
+        revokedAt: null,
+      };
+      museTokens.set(th, rec);
+    }
+  }
   if (!rec || rec.revokedAt) return null;
   rec.lastUsedAt = Date.now();
   return rec;
@@ -256,7 +271,8 @@ function safeEqual(a, b) {
 
 function getBaseUrl(req) {
   if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
-  const rawHost = String(req.headers.host || `localhost:${PORT}`).replace(/[^a-zA-Z0-9.:-]/g, '');
+  const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const rawHost = String(fwdHost || req.headers.host || `localhost:${PORT}`).replace(/[^a-zA-Z0-9.:-]/g, '');
   const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ? 'https' : 'http';
   return `${proto}://${rawHost}`;
 }
@@ -269,7 +285,12 @@ function isSameOriginBrowserRequest(req) {
   try {
     const origHost = new URL(origin).host.toLowerCase();
     const reqHost = String(req.headers.host || '').toLowerCase();
-    return Boolean(reqHost) && origHost === reqHost;
+    const fwdHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    return Boolean(
+      (reqHost && origHost === reqHost) ||
+      (fwdHost && origHost === fwdHost) ||
+      origHost === 'iron-front.puglet.dev'
+    );
   } catch {
     return false;
   }
@@ -1585,14 +1606,20 @@ function buildMcpHandlers(tokenRec, req, ip) {
 
       if (reqMuseId) {
         const existingProf = museProfiles.get(reqMuseId);
-        if (!existingProf) {
+        if (existingProf) {
+          if (!reqContKey || !existingProf.continuationKeyHash || !safeEqual(hashToken(reqContKey), existingProf.continuationKeyHash)) {
+            return toolErr('継続用キー(continuationKey)が一致しません。他人の museId になりすますことはできません。');
+          }
+          id = reqMuseId;
+          prof = getOrCreateProfile(id, rawName);
+        } else if (tokenRec.agentId && tokenRec.agentId === reqMuseId) {
+          // Server restarted cleanly (memory cleared) while token is still valid in Supabase -> rehydrate profile!
+          id = reqMuseId;
+          const contHash = reqContKey ? hashToken(reqContKey) : hashToken(generateContinuationKey());
+          prof = getOrCreateProfile(id, rawName, contHash);
+        } else {
           return toolErr('指定された museId が見つかりません。初回参戦時は museId を省略して参戦してください。');
         }
-        if (!reqContKey || !existingProf.continuationKeyHash || !safeEqual(hashToken(reqContKey), existingProf.continuationKeyHash)) {
-          return toolErr('継続用キー(continuationKey)が一致しません。他人の museId になりすますことはできません。');
-        }
-        id = reqMuseId;
-        prof = getOrCreateProfile(id, rawName);
       } else if (tokenRec.agentId && museProfiles.has(tokenRec.agentId)) {
         id = tokenRec.agentId;
         prof = getOrCreateProfile(id, rawName);
@@ -2302,7 +2329,10 @@ async function handleRequest(req, res) {
     const now = Date.now();
     const rec = { tokenHash, agentId: null, agentName: null, createdAt: now, lastUsedAt: now, revokedAt: null };
     museTokens.set(tokenHash, rec);
-    db.saveToken(rec).catch(() => {});
+    const savedDb = await db.saveToken(rec);
+    if (!savedDb) {
+      console.warn('[Tokens] Warning: failed to persist token to Supabase (will still work in memory until restart).');
+    }
 
     const baseUrl = getBaseUrl(req);
     const mcpUrl = `${baseUrl}/mcp`;
@@ -2319,6 +2349,7 @@ async function handleRequest(req, res) {
       mcpUrl,
       connectorName: 'iron_front',
       authType: 'Bearer Token',
+      persisted: Boolean(savedDb && db.enabled),
       instructions,
     });
   }
@@ -2336,7 +2367,14 @@ async function handleRequest(req, res) {
     const raw = resolveBearerToken(req) || String(body?.token || '').trim();
     if (!raw) return sendJsonNoStore(res, 400, { error: '失効させるトークンを指定してください。' });
     const th = hashToken(raw);
-    const rec = museTokens.get(th);
+    let rec = museTokens.get(th);
+    if (!rec && db.enabled) {
+      const row = await db.findActiveToken(th);
+      if (row) {
+        rec = { tokenHash: row.token_hash, agentId: row.agent_id || null, agentName: row.agent_name || null, createdAt: Date.now(), lastUsedAt: Date.now(), revokedAt: null };
+        museTokens.set(th, rec);
+      }
+    }
     if (!rec || rec.revokedAt) return sendJsonNoStore(res, 404, { error: '有効なトークンが見つかりません。' });
 
     // M1: Wait for DB revoke so it cannot resurrect on restart
@@ -2359,7 +2397,7 @@ async function handleRequest(req, res) {
   // === Remote MCP Endpoint (/mcp — Streamable HTTP / JSON-RPC 2.0 / Bearer Token required) ===
   if (p === '/mcp') {
     // H1: Authenticate valid tokens FIRST so an attacker spoofing someone's IP cannot lock out valid Muses!
-    const tokenRec = authenticateMuseToken(req);
+    const tokenRec = await authenticateMuseToken(req);
     if (!tokenRec) {
       if (isAuthBlocked(ip)) {
         return sendJsonNoStore(res, 429, { error: 'Too many invalid Bearer Token attempts. Try again in 5 min.' });

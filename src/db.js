@@ -228,6 +228,14 @@ class DbStore {
     return all;
   }
 
+  async findActiveToken(tokenHash) {
+    if (!this.enabled || !tokenHash) return null;
+    const rows = await this._req(
+      `iron_muse_tokens?select=token_hash,agent_id,agent_name,created_at,revoked_at&token_hash=eq.${encodeURIComponent(tokenHash)}&revoked_at=is.null&limit=1`
+    );
+    return Array.isArray(rows) && rows[0] ? rows[0] : null;
+  }
+
   async saveToken(record) {
     if (!this.enabled) return true;
     // M1: Do NOT send revoked_at on upsert so a concurrent revoke is never overwritten
