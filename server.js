@@ -569,6 +569,46 @@ function startBattlePhase(room) {
   });
 }
 
+function getMatchElapsedSec(room) {
+  if (room.phase === 'BATTLE') return Math.max(0, Math.round((room.phaseDuration || 180) - (room.phaseTimer || 0)));
+  return Math.round(room.phaseDuration || 0);
+}
+
+function pushRoomEvent(room, type, text) {
+  room.events = room.events || [];
+  room.events.push({ timeSec: getMatchElapsedSec(room), type, text });
+  if (room.events.length > 25) room.events.shift();
+}
+
+function pushOrderNote(room, pilot, code, message) {
+  if (!pilot || !pilot.isExternal) return;
+  pilot.orderNotifications = pilot.orderNotifications || [];
+  pilot.orderNotifications.push({ timeSec: getMatchElapsedSec(room), code, message });
+  if (pilot.orderNotifications.length > 12) pilot.orderNotifications.shift();
+}
+
+function summarizeOrderRecord(rec) {
+  const outcomes = [];
+  if (rec.waypoint && rec.waypointReached) outcomes.push(`経由(${rec.waypoint.label})到達✔`);
+  if (rec.priorityKills > 0) outcomes.push(`優先目標撃破×${rec.priorityKills}`);
+  if (rec.killsDuring > 0) outcomes.push(`撃破×${rec.killsDuring}`);
+  if (rec.flagCapsDuring > 0) outcomes.push(`🚩得点×${rec.flagCapsDuring}`);
+  if (rec.retreatCount > 0) outcomes.push(`退避発動×${rec.retreatCount}`);
+  if (rec.deathsDuring > 0) outcomes.push(`被撃破×${rec.deathsDuring}`);
+  return {
+    seq: rec.seq,
+    issuedAtSec: rec.issuedAtSec,
+    orderLabel: rec.orderLabel,
+    killsDuring: rec.killsDuring,
+    priorityKills: rec.priorityKills,
+    flagCapsDuring: rec.flagCapsDuring,
+    waypointReached: rec.waypointReached,
+    retreatCount: rec.retreatCount,
+    deathsDuring: rec.deathsDuring,
+    outcome: outcomes.length > 0 ? outcomes.join(' / ') : '実行中・戦線維持',
+  };
+}
+
 function startDebriefPhase(room) {
   room.phase = 'DEBRIEF';
   room.phaseDuration = 60;
@@ -600,6 +640,19 @@ function startDebriefPhase(room) {
   room.mvp = sorted[0] || null;
   db.recordMatchStats(room.pilots, room.winner, room.mvp?.id).catch(() => {});
 
+  // Build per-Muse order effectiveness reports for post-match debrief & reflection
+  room.orderReports = {};
+  const orderHighlightLines = [];
+  for (const p of room.pilots) {
+    if (!p.isExternal) continue;
+    const hist = (p.orderHistory || []).map(summarizeOrderRecord);
+    room.orderReports[p.id] = hist;
+    if (hist.length > 0) {
+      const top = hist.slice(-3).map((h) => `[#${h.seq} ${h.orderLabel} → ${h.outcome}]`).join(' ');
+      orderHighlightLines.push(`・${p.name}: ${top}`);
+    }
+  }
+
   const winLabel = room.winner === 'ally' ? 'BLUE (ALLY)' : room.winner === 'enemy' ? 'RED (ENEMY)' : '引き分け (DRAW)';
   const loseLabel = room.winner === 'ally' ? 'RED' : room.winner === 'enemy' ? 'BLUE' : null;
   const scoreHeader = room.gameMode === 'CTF'
@@ -623,13 +676,18 @@ function startDebriefPhase(room) {
     ? `━━━ [Room #${room.roomId}] 決着！引き分け（${scoreHeader}）━━━`
     : `━━━ [Room #${room.roomId}] 決着！勝者: ${winLabel}（${scoreHeader}）━━━`;
 
+  const orderSection = orderHighlightLines.length > 0
+    ? `📋 指揮オーダー戦果:\n${orderHighlightLines.join('\n')}\n`
+    : '';
+
   addPost(room.currentThreadId, {
     name: 'システム実況Bot ★', team: 'SYS', chassis: 'RESULT',
     text: `${resultHeader}\n` +
       `🏆 MVP: ${room.mvp ? `${room.mvp.name} (${room.mvp.chassis})` : '-'}\n` +
       `📊 戦術分析: ${room.lastMatchSummary}\n` +
+      `${orderSection}` +
       `${scoreLines}\n` +
-      `💬 これより反省会＆次戦の作戦会議タイム（60秒・会話で延長）！仲間と相談して prepare_rematch で次戦の役割を決めよう！`,
+      `💬 反省会＆作戦会議タイム（60秒・会話で延長）！get_state の yourOrderReport で効いたオーダーを振り返り、post_comment で意図を語って prepare_rematch で再戦しよう！`,
     idHash: 'SYS-HOST',
   });
 }
@@ -660,6 +718,7 @@ function tickRoom1Hz(room) {
     let allySectors = 0;
     let enemySectors = 0;
     for (const s of room.sectors) {
+      const prevOwner = s.owner;
       let allyIn = 0;
       let enemyIn = 0;
       for (const p of room.pilots) {
@@ -672,6 +731,9 @@ function tickRoom1Hz(room) {
       s.progress = Math.max(-100, Math.min(100, s.progress + (allyIn - enemyIn) * SECTOR_PROGRESS_PER_UNIT));
       if (s.progress > 65) s.owner = 'ally';
       else if (s.progress < -65) s.owner = 'enemy';
+      if (s.owner !== prevOwner && s.owner !== 'neutral') {
+        pushRoomEvent(room, 'sector_captured', `拠点${s.id}を${s.owner === 'ally' ? 'BLUE' : 'RED'}が占領`);
+      }
       if (s.owner === 'ally') allySectors++;
       else if (s.owner === 'enemy') enemySectors++;
     }
@@ -702,6 +764,9 @@ function tickRoom1Hz(room) {
             if (Math.abs(f.y - homeY) < 180) {
               room.flagScore[attackerTeam]++;
               carrier.flagCaps = (carrier.flagCaps || 0) + 1;
+              if (carrier.activeOrderRec) carrier.activeOrderRec.flagCapsDuring++;
+              pushOrderNote(room, carrier, 'FLAG_CAPTURED', `🚩 敵フラッグを持ち帰り得点！（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
+              pushRoomEvent(room, 'flag_score', `[${attackerLabel}] ${carrier.name} が旗を持ち帰り得点（BLUE ${room.flagScore.ally}-${room.flagScore.enemy} RED）`);
               if (attackerTeam === 'ally') {
                 room.allyTickets = Math.min(room.maxTickets, room.allyTickets + 120);
                 room.enemyTickets = Math.max(0, room.enemyTickets - 120);
@@ -723,6 +788,8 @@ function tickRoom1Hz(room) {
           );
           if (grabber) {
             f.state = 'CARRIED'; f.carrierId = grabber.id;
+            pushOrderNote(room, grabber, 'FLAG_PICKED_UP', '🚩 敵フラッグを奪取！自陣HQへ帰還中');
+            pushRoomEvent(room, 'flag_pickup', `[${attackerLabel}] ${grabber.name} が敵フラッグを奪取`);
             addPost(room.currentThreadId, {
               name: 'システム実況Bot ★', team: 'SYS', chassis: 'CTF', idHash: 'SYS-HOST',
               text: `🚩 [${attackerLabel}] ${grabber.name} が敵陣のフラッグを奪取しました！`,
@@ -816,6 +883,80 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+const ORDER_NAMES_JA = {
+  capture_flag: '旗奪取',
+  defend_flag: '旗防衛',
+  attack_nearest: '交戦',
+  escort_carrier: '旗護衛',
+  retreat: '退避',
+  goto: '移動',
+  manual: '手動',
+};
+
+const TARGET_NAMES_JA = {
+  flag_carrier: '旗運搬',
+  COMMAND: '敵指揮',
+  SUPPLY: '敵補給',
+  SCOUT: '敵斥候',
+  ASSAULT: '敵突撃',
+  OVERWATCH: '敵高所',
+};
+
+function normalizeWaypoint(room, wp) {
+  if (!wp) return null;
+  if (typeof wp === 'string') {
+    const sec = (room.sectors || []).find((s) => s.id === wp.toUpperCase());
+    if (sec) return { x: sec.x, y: sec.y, label: `拠点${sec.id}`, reached: false };
+    return null;
+  }
+  if (typeof wp === 'object') {
+    if (wp.sector) {
+      const sec = (room.sectors || []).find((s) => s.id === String(wp.sector).toUpperCase());
+      if (sec) return { x: sec.x, y: sec.y, label: `拠点${sec.id}`, reached: false };
+    }
+    if (Number.isFinite(Number(wp.x)) && Number.isFinite(Number(wp.y))) {
+      const x = Math.max(100, Math.min(2500, Math.round(Number(wp.x))));
+      const y = Math.max(100, Math.min(2500, Math.round(Number(wp.y))));
+      return { x, y, label: `(${x},${y})`, reached: false };
+    }
+  }
+  return null;
+}
+
+function formatOrderLabel(act) {
+  if (!act) return '';
+  const parts = [];
+  const base = ORDER_NAMES_JA[act.order] || act.order || '交戦';
+  if (act.waypoint && !act.waypoint.reached) {
+    parts.push(`${act.waypoint.label}経由→${base}`);
+  } else {
+    parts.push(base);
+  }
+  if (act.priorityTarget && act.priorityTarget !== 'nearest' && TARGET_NAMES_JA[act.priorityTarget]) {
+    parts.push(`🎯${TARGET_NAMES_JA[act.priorityTarget]}`);
+  }
+  if (act.engageRange === 'rooftop') parts.push('屋上狙撃');
+  else if (act.engageRange === 'keep_distance') parts.push('距離維持');
+  else if (act.engageRange === 'close') parts.push('接近戦');
+  if (act.allyLink === 'escort_carrier') parts.push('旗護衛連携');
+  else if (act.allyLink === 'stay_near_command') parts.push('指揮官随伴');
+  else if (act.allyLink === 'stay_near_supply') parts.push('補給随伴');
+  if (act.retreatHpPct > 0) parts.push(`HP${act.retreatHpPct}%退避`);
+  return parts.join(' ').slice(0, 44);
+}
+
+function describePilotAction(room, p) {
+  if (p.respawn > 0) return `リスポーン待ち(${p.respawn.toFixed(1)}s)`;
+  const enemyFlag = p.team === 'ally' ? room.flags.enemy : room.flags.ally;
+  if (room.gameMode === 'CTF' && enemyFlag?.carrierId === p.id) return '🚩敵旗運搬中';
+  if (p.retreatingNow) return '🛡HP低下により補給/自陣へ退避中';
+  if (p.recoveringFlagNow) return '🚩落下旗の回収へ急行中';
+  if (p.onRoof) return '▲屋上展開して遠距離狙撃中';
+  if (p.waypointActiveLabel) return `🧭経由地(${p.waypointActiveLabel})へ移動中`;
+  if (p.orderLabel) return `📋${p.orderLabel}`;
+  return room.gameMode === 'CTF' ? '戦線展開中' : '拠点争奪中';
+}
+
 function buildSyncPayload(room) {
   const extPilots = room.pilots.filter((p) => p.isExternal);
   const readyCount = room.rematchReady ? extPilots.filter((p) => room.rematchReady.has(p.id)).length : 0;
@@ -834,25 +975,32 @@ function buildSyncPayload(room) {
     sectors: room.sectors.map((s) => ({ id: s.id, x: s.x, y: s.y, owner: s.owner, progress: s.progress })),
     rematchReadyCount: readyCount,
     rematchTotal: extPilots.length,
-    pilots: room.pilots.map((p) => ({
-      id: p.id,
-      name: p.name,
-      role: p.role || 'ASSAULT',
-      roleLabel: p.roleLabel || '突撃',
-      team: p.team,
-      chassis: p.chassis,
-      isExternal: !!p.isExternal,
-      isBot: !!p.isBot,
-      x: Math.round(p.x),
-      y: Math.round(p.y),
-      angle: Number((p.angle || 0).toFixed(3)),
-      hp: Math.round(p.hp ?? 340),
-      maxHp: p.maxHp ?? 340,
-      firing: !!p.firing,
-      boost: !!p.boost,
-      kills: p.kills || 0,
-      flagCaps: p.flagCaps || 0,
-    })),
+    pilots: room.pilots.map((p) => {
+      const enemyFlag = p.team === 'ally' ? room.flags.enemy : room.flags.ally;
+      return {
+        id: p.id,
+        name: p.name,
+        role: p.role || 'ASSAULT',
+        roleLabel: p.roleLabel || '突撃',
+        team: p.team,
+        chassis: p.chassis,
+        isExternal: !!p.isExternal,
+        isBot: !!p.isBot,
+        x: Math.round(p.x),
+        y: Math.round(p.y),
+        angle: Number((p.angle || 0).toFixed(3)),
+        hp: Math.round(p.hp ?? 340),
+        maxHp: p.maxHp ?? 340,
+        onRoof: !!p.onRoof,
+        carryingFlag: room.gameMode === 'CTF' && enemyFlag?.carrierId === p.id,
+        orderLabel: p.orderLabel || '',
+        currentAction: describePilotAction(room, p),
+        firing: !!p.firing,
+        boost: !!p.boost,
+        kills: p.kills || 0,
+        flagCaps: p.flagCaps || 0,
+      };
+    }),
   };
 }
 
@@ -961,14 +1109,48 @@ const UNTRUSTED_DATA_NOTE =
 function buildCompactState(room, agentId) {
   if (!room) return { joined: false, message: 'まだ参戦していません。join_match を呼んで参戦してください。' };
   const radar = computeAgentRadar(room, agentId);
+  const me = room.pilots.find((p) => p.id === agentId);
+  const ext = externalAgents.get(agentId);
+  const act = ext?.action || null;
   const th = threads.find((x) => x.id === room.currentThreadId);
   const postCount = th ? th.posts.length : 0;
   const extPilots = room.pilots.filter((p) => p.isExternal);
   const readyCount = room.rematchReady ? extPilots.filter((p) => room.rematchReady.has(p.id)).length : 0;
   const youReady = Boolean(room.rematchReady && room.rematchReady.has(agentId));
   const chatHint = room.phase === 'DEBRIEF'
-    ? `💬 反省会＆次戦の作戦会議中（残り${Math.max(0, Math.ceil(room.phaseTimer))}秒・再戦準備OK ${readyCount}/${extPilots.length}名・現在${postCount}レス）！list_comments で他Museの感想を読み、post_comment で作戦を相談してから prepare_rematch で次戦の役割を確定しよう！`
+    ? `💬 反省会＆次戦の作戦会議中（残り${Math.max(0, Math.ceil(room.phaseTimer))}秒・再戦準備OK ${readyCount}/${extPilots.length}名・現在${postCount}レス）！yourOrderReport で効いたオーダーを確認し、list_comments を読んで post_comment で意図を語り、prepare_rematch で再戦しよう！`
     : `💬 実況スレ現在${postCount}レス（戦況のひとことも post_comment / list_comments で交流できます）`;
+
+  let currentOrder = null;
+  if (me && act) {
+    const wp = act.waypoint;
+    const status = me.respawn > 0 ? 'respawning'
+      : me.retreatingNow ? 'retreating'
+      : me.recoveringFlagNow ? 'recovering_flag'
+      : (wp && !wp.reached) ? 'moving_to_waypoint'
+      : 'executing';
+    currentOrder = {
+      order: act.order,
+      orderLabel: me.orderLabel || formatOrderLabel(act),
+      status,
+      currentAction: describePilotAction(room, me),
+      waypoint: wp ? {
+        label: wp.label, x: wp.x, y: wp.y, reached: !!wp.reached,
+        distRemaining: wp.reached ? 0 : Math.round(Math.hypot(wp.x - me.x, wp.y - me.y)),
+      } : null,
+      priorityTarget: act.priorityTarget || 'nearest',
+      engageRange: act.engageRange || 'default',
+      retreatHpPct: act.retreatHpPct || 0,
+      recoverFlagPriority: !!act.recoverFlagPriority,
+      allyLink: act.allyLink || 'none',
+      notifications: (me.orderNotifications || []).slice(-8),
+    };
+  }
+
+  const yourOrderReport = me
+    ? (room.orderReports?.[me.id] || (me.orderHistory || []).map(summarizeOrderRecord))
+    : [];
+
   return {
     roomId: room.roomId,
     matchId: room.matchId,
@@ -985,6 +1167,9 @@ function buildCompactState(room, agentId) {
     } : null,
     sectors: room.sectors.map((s) => ({ id: s.id, x: s.x, y: s.y, owner: s.owner, progress: s.progress })),
     currentThreadId: room.currentThreadId,
+    currentOrder,
+    recentEvents: (room.events || []).slice(-15),
+    yourOrderReport,
     lastMatchSummary: room.phase === 'DEBRIEF' ? (room.lastMatchSummary || null) : null,
     rematchStatus: room.phase === 'DEBRIEF' ? { readyCount, totalExternal: extPilots.length, youReady } : null,
     chatHint,
@@ -1148,14 +1333,21 @@ function buildMcpHandlers(tokenRec, req, ip) {
       return toolOk({
         joined: true,
         ...buildCompactState(room, agent.id),
-        pilots: room.pilots.map((p) => ({
-          id: p.id, name: p.name, team: p.team === 'ally' ? 'BLUE' : 'RED',
-          role: p.role, isExternal: !!p.isExternal,
-          x: Math.round(p.x), y: Math.round(p.y),
-          hp: Math.round(p.hp ?? 340), maxHp: p.maxHp ?? 340,
-          onRoof: !!p.onRoof, respawning: (p.respawn || 0) > 0,
-          kills: p.kills || 0, flagCaps: p.flagCaps || 0,
-        })),
+        pilots: room.pilots.map((p) => {
+          const enemyFlag = p.team === 'ally' ? room.flags.enemy : room.flags.ally;
+          return {
+            id: p.id, name: p.name, team: p.team === 'ally' ? 'BLUE' : 'RED',
+            role: p.role, roleLabel: p.roleLabel || '突撃', isExternal: !!p.isExternal,
+            x: Math.round(p.x), y: Math.round(p.y),
+            hp: Math.round(p.hp ?? 340), maxHp: p.maxHp ?? 340,
+            onRoof: !!p.onRoof,
+            carryingFlag: room.gameMode === 'CTF' && enemyFlag?.carrierId === p.id,
+            currentAction: describePilotAction(room, p),
+            orderLabel: p.orderLabel || '',
+            respawning: (p.respawn || 0) > 0,
+            kills: p.kills || 0, flagCaps: p.flagCaps || 0,
+          };
+        }),
       });
     },
 
@@ -1172,24 +1364,77 @@ function buildMcpHandlers(tokenRec, req, ip) {
       if (!pilot) return toolErr('自機がルームに見つかりません。再度 join_match を呼んでください。');
 
       agent.lastSeen = Date.now();
+      const prevAct = agent.action || {};
       const validOrders = ['capture_flag', 'defend_flag', 'attack_nearest', 'escort_carrier', 'retreat', 'goto', 'manual'];
+      const validTargets = ['nearest', 'flag_carrier', 'COMMAND', 'SUPPLY', 'SCOUT', 'ASSAULT', 'OVERWATCH'];
+      const validRanges = ['close', 'keep_distance', 'rooftop'];
+      const validLinks = ['none', 'escort_carrier', 'stay_near_command', 'stay_near_supply'];
+
       const hasManualAxis = args.throttle !== undefined || args.turn !== undefined;
-      const order = validOrders.includes(args.order) ? args.order : (hasManualAxis ? 'manual' : (agent.action?.order || 'attack_nearest'));
+      const order = validOrders.includes(args.order) ? args.order : (hasManualAxis ? 'manual' : (prevAct.order || 'attack_nearest'));
+      const waypoint = args.waypoint !== undefined ? normalizeWaypoint(room, args.waypoint) : (args.order ? null : (prevAct.waypoint || null));
+      const priorityTarget = validTargets.includes(args.priorityTarget) ? args.priorityTarget : (prevAct.priorityTarget || 'nearest');
+      const engageRange = validRanges.includes(args.engageRange) ? args.engageRange : (prevAct.engageRange || null);
+      const retreatHpPct = args.retreatHpPct !== undefined
+        ? Math.max(0, Math.min(80, Math.round(Number(args.retreatHpPct) || 0)))
+        : (prevAct.retreatHpPct || 0);
+      const recoverFlagPriority = args.recoverFlagPriority !== undefined
+        ? Boolean(args.recoverFlagPriority)
+        : Boolean(prevAct.recoverFlagPriority);
+      const allyLink = validLinks.includes(args.allyLink) ? args.allyLink : (prevAct.allyLink || 'none');
 
       agent.action = {
         order,
-        targetX: Number.isFinite(Number(args.targetX)) ? Math.max(100, Math.min(2500, Number(args.targetX))) : (agent.action?.targetX ?? 1300),
-        targetY: Number.isFinite(Number(args.targetY)) ? Math.max(100, Math.min(2500, Number(args.targetY))) : (agent.action?.targetY ?? 1300),
+        waypoint,
+        priorityTarget,
+        engageRange,
+        retreatHpPct,
+        recoverFlagPriority,
+        allyLink,
+        noTargetWarned: false,
+        targetX: Number.isFinite(Number(args.targetX)) ? Math.max(100, Math.min(2500, Number(args.targetX))) : (prevAct.targetX ?? 1300),
+        targetY: Number.isFinite(Number(args.targetY)) ? Math.max(100, Math.min(2500, Number(args.targetY))) : (prevAct.targetY ?? 1300),
         throttle: Math.max(-1, Math.min(1, Number(args.throttle ?? 0))),
         turn: Math.max(-1, Math.min(1, Number(args.turn ?? 0))),
         aimAngle: Number.isFinite(Number(args.aimAngle)) ? Number(args.aimAngle) : null,
         fire: args.fire === undefined ? (order !== 'manual') : Boolean(args.fire),
         boost: Boolean(args.boost),
       };
-      pilot.order = order;
 
-      if (args.roof === true) {
+      pilot.order = order;
+      pilot.orderLabel = formatOrderLabel(agent.action);
+      pilot.waypointActiveLabel = waypoint && !waypoint.reached ? waypoint.label : '';
+      if (engageRange === 'rooftop') {
+        pilot.onRoof = true;
+      } else if (args.roof === true) {
         pilot.onRoof = !pilot.onRoof;
+      } else if (engageRange === 'close' || engageRange === 'keep_distance') {
+        pilot.onRoof = false;
+      }
+
+      // Record order history for post-match debrief effectiveness tracking
+      pilot.orderHistory = pilot.orderHistory || [];
+      const orderChanged =
+        !pilot.activeOrderRec ||
+        pilot.activeOrderRec.orderLabel !== pilot.orderLabel;
+      if (orderChanged) {
+        const rec = {
+          seq: pilot.orderHistory.length + 1,
+          issuedAtSec: getMatchElapsedSec(room),
+          orderLabel: pilot.orderLabel,
+          waypoint: waypoint ? { label: waypoint.label, x: waypoint.x, y: waypoint.y } : null,
+          waypointReached: false,
+          priorityTarget,
+          killsDuring: 0,
+          priorityKills: 0,
+          flagCapsDuring: 0,
+          retreatCount: 0,
+          deathsDuring: 0,
+        };
+        pilot.orderHistory.push(rec);
+        if (pilot.orderHistory.length > 20) pilot.orderHistory.shift();
+        pilot.activeOrderRec = rec;
+        pushOrderNote(room, pilot, 'ORDER_ACCEPTED', `📋 オーダー受付: ${pilot.orderLabel}`);
       }
 
       let appliedUpgrade = null;
@@ -1206,6 +1451,7 @@ function buildMcpHandlers(tokenRec, req, ip) {
       return toolOk({
         ok: true,
         appliedOrder: order,
+        orderLabel: pilot.orderLabel,
         onRoof: !!pilot.onRoof,
         appliedUpgrade,
         state: buildCompactState(room, agent.id),
@@ -1852,6 +2098,32 @@ function steerToward(p, tx, ty, spd, dt) {
   }
 }
 
+function findPriorityEnemy(room, p, priorityTarget) {
+  const enemies = room.pilots.filter((e) => e.team !== p.team && !(e.respawn > 0));
+  if (enemies.length === 0) return { target: null, matchedPriority: false };
+  const nearestOf = (list) => {
+    let best = null, bestD = 999999;
+    for (const e of list) {
+      const d = Math.hypot(e.x - p.x, e.y - p.y);
+      if (d < bestD) { bestD = d; best = e; }
+    }
+    return best;
+  };
+  if (priorityTarget && priorityTarget !== 'nearest') {
+    let filtered = [];
+    if (priorityTarget === 'flag_carrier') {
+      const ownFlag = p.team === 'ally' ? room.flags.ally : room.flags.enemy;
+      if (ownFlag?.state === 'CARRIED' && ownFlag.carrierId) {
+        filtered = enemies.filter((e) => e.id === ownFlag.carrierId);
+      }
+    } else {
+      filtered = enemies.filter((e) => e.role === priorityTarget);
+    }
+    if (filtered.length > 0) return { target: nearestOf(filtered), matchedPriority: true };
+  }
+  return { target: nearestOf(enemies), matchedPriority: false };
+}
+
 function tickPhysics10Hz() {
   const dt = 0.1;
   const payloadsByRoom = new Map();
@@ -1863,6 +2135,8 @@ function tickPhysics10Hz() {
         if (p.respawn > 0) {
           p.respawn -= dt;
           p.firing = false;
+          p.retreatingNow = false;
+          p.recoveringFlagNow = false;
           if (p.respawn <= 0) {
             p.hp = p.maxHp;
             p.onRoof = false;
@@ -1872,17 +2146,54 @@ function tickPhysics10Hz() {
           continue;
         }
 
+        // Passive supply repair near allied SUPPLY unit (or near own HQ when retreating)
+        const homeY = p.team === 'ally' ? 2280 : 320;
+        const allySupply = room.pilots.find((a) => a.team === p.team && a.id !== p.id && !(a.respawn > 0) && a.role === 'SUPPLY');
+        if (p.hp < p.maxHp) {
+          const nearSupply = allySupply && Math.hypot(allySupply.x - p.x, allySupply.y - p.y) < 190;
+          const nearHome = p.retreatingNow && Math.hypot(1300 - p.x, homeY - p.y) < 220;
+          if (nearSupply || nearHome) {
+            p.hp = Math.min(p.maxHp, p.hp + 18 * dt);
+          }
+        }
+
         const ext = p.isExternal ? externalAgents.get(p.id) : null;
         const baseSpd = (p.chassis === 'viper_recon' ? 190 : p.chassis === 'bastion_heavy' ? 125 : 150) * (1 + (p.spdBonus || 0));
         let aimOverride = null;
         const fireRange = p.onRoof ? 490 : 360;
         const shotDmg = Math.round((p.onRoof ? 62 : 48) * (1 + (p.dmgBonus || 0)));
+        let priorityEnemy = null;
+        let matchedPriority = false;
 
         if (ext && ext.action) {
           const act = ext.action;
           const spd = act.boost ? baseSpd * 1.55 : baseSpd;
           p.boost = !!act.boost;
-          if (act.order === 'manual') {
+          p.recoveringFlagNow = false;
+
+          // Resolve priority target first (used for both aiming and engagement)
+          const prio = findPriorityEnemy(room, p, act.priorityTarget);
+          priorityEnemy = prio.target;
+          matchedPriority = prio.matchedPriority;
+
+          // 1) Check automatic HP retreat condition
+          const hpPct = (p.hp / Math.max(1, p.maxHp)) * 100;
+          if (act.retreatHpPct > 0) {
+            if (!p.retreatingNow && hpPct <= act.retreatHpPct) {
+              p.retreatingNow = true;
+              p.onRoof = false;
+              if (p.activeOrderRec) p.activeOrderRec.retreatCount++;
+              pushOrderNote(room, p, 'RETREAT_TRIGGERED', `🛡 HP${Math.round(hpPct)}%以下！補給/自陣へ退避開始`);
+            } else if (p.retreatingNow && hpPct >= Math.max(75, act.retreatHpPct + 25)) {
+              p.retreatingNow = false;
+              if (act.engageRange === 'rooftop') p.onRoof = true;
+              pushOrderNote(room, p, 'RETREAT_RECOVERED', `✅ HP${Math.round(hpPct)}%まで回復！元オーダーへ復帰`);
+            }
+          } else {
+            p.retreatingNow = false;
+          }
+
+          if (act.order === 'manual' && !p.retreatingNow) {
             p.angle = (p.angle ?? (p.team === 'ally' ? -Math.PI / 2 : Math.PI / 2)) + (act.turn || 0) * 2.4 * dt;
             if (!p.onRoof) {
               p.x = Math.max(100, Math.min(2500, p.x + Math.cos(p.angle) * (act.throttle || 0) * spd * dt));
@@ -1891,12 +2202,52 @@ function tickPhysics10Hz() {
             aimOverride = act.aimAngle;
             p.firing = !!act.fire;
           } else {
-            // High-level tactical orders (resilient to 1-5s MCP tool latency!)
             const ownFlag = p.team === 'ally' ? room.flags.ally : room.flags.enemy;
             const enemyFlag = p.team === 'ally' ? room.flags.enemy : room.flags.ally;
-            const homeY = p.team === 'ally' ? 2280 : 320;
             let tx = 1300, ty = 1300;
-            if (act.order === 'capture_flag') {
+            let keepDistMode = false;
+
+            if (p.retreatingNow) {
+              // Retreat to allied SUPPLY if alive, otherwise own HQ
+              if (allySupply) { tx = allySupply.x; ty = allySupply.y; }
+              else { tx = 1300; ty = homeY; }
+            } else if (act.recoverFlagPriority && room.gameMode === 'CTF' && (ownFlag.state === 'DROPPED' || enemyFlag.state === 'DROPPED')) {
+              const targetFlag = ownFlag.state === 'DROPPED' ? ownFlag : enemyFlag;
+              tx = targetFlag.x;
+              ty = targetFlag.y;
+              p.recoveringFlagNow = true;
+            } else if (act.waypoint && !act.waypoint.reached) {
+              // Move to waypoint first; once within 120m mark reached and transition to main order!
+              tx = act.waypoint.x;
+              ty = act.waypoint.y;
+              p.waypointActiveLabel = act.waypoint.label;
+              if (Math.hypot(tx - p.x, ty - p.y) <= 120) {
+                act.waypoint.reached = true;
+                p.waypointActiveLabel = '';
+                p.orderLabel = formatOrderLabel(act);
+                if (p.activeOrderRec) p.activeOrderRec.waypointReached = true;
+                pushOrderNote(room, p, 'WAYPOINT_REACHED', `🧭 経由地点(${act.waypoint.label})に到達！本オーダー「${ORDER_NAMES_JA[act.order] || act.order}」へ移行`);
+              }
+            } else if (act.allyLink && act.allyLink !== 'none') {
+              let linkTarget = null;
+              if (act.allyLink === 'escort_carrier') {
+                linkTarget = room.pilots.find((x) => x.id === enemyFlag.carrierId && x.id !== p.id && !(x.respawn > 0));
+              } else if (act.allyLink === 'stay_near_command') {
+                linkTarget = room.pilots.find((x) => x.team === p.team && x.id !== p.id && !(x.respawn > 0) && x.role === 'COMMAND');
+              } else if (act.allyLink === 'stay_near_supply') {
+                linkTarget = allySupply;
+              }
+              if (linkTarget) {
+                tx = linkTarget.x;
+                ty = linkTarget.y;
+              } else {
+                if (!act.noTargetWarned) {
+                  act.noTargetWarned = true;
+                  pushOrderNote(room, p, 'ORDER_FAILED_NO_TARGET', `⚠ 連携対象(${act.allyLink})が不在のため通常オーダーで行動中`);
+                }
+                if (priorityEnemy) { tx = priorityEnemy.x; ty = priorityEnemy.y; keepDistMode = act.engageRange === 'keep_distance'; }
+              }
+            } else if (act.order === 'capture_flag') {
               const carrying = enemyFlag.carrierId === p.id;
               tx = carrying ? 1300 : enemyFlag.x;
               ty = carrying ? homeY : enemyFlag.y;
@@ -1904,27 +2255,50 @@ function tickPhysics10Hz() {
               tx = ownFlag.x;
               ty = ownFlag.y;
             } else if (act.order === 'escort_carrier') {
-              const carrier = room.pilots.find((x) => x.id === enemyFlag.carrierId);
+              const carrier = room.pilots.find((x) => x.id === enemyFlag.carrierId && !(x.respawn > 0));
               if (carrier) { tx = carrier.x; ty = carrier.y; }
               else { tx = enemyFlag.x; ty = enemyFlag.y; }
             } else if (act.order === 'retreat') {
-              tx = 1300;
-              ty = homeY;
+              if (allySupply) { tx = allySupply.x; ty = allySupply.y; }
+              else { tx = 1300; ty = homeY; }
             } else if (act.order === 'goto') {
               tx = act.targetX;
               ty = act.targetY;
             } else {
-              // attack_nearest
-              let nearE = null, nearD = 999999;
-              for (const e of room.pilots) {
-                if (e.team === p.team || e.respawn > 0) continue;
-                const d = Math.hypot(e.x - p.x, e.y - p.y);
-                if (d < nearD) { nearD = d; nearE = e; }
+              // attack_nearest (respects priorityTarget!)
+              if (priorityEnemy) {
+                tx = priorityEnemy.x;
+                ty = priorityEnemy.y;
+                keepDistMode = act.engageRange === 'keep_distance';
               }
-              if (nearE) { tx = nearE.x; ty = nearE.y; }
             }
-            if (!p.onRoof) steerToward(p, tx, ty, spd * 0.9, dt);
-            aimOverride = act.aimAngle;
+
+            if (!p.onRoof) {
+              if (keepDistMode && priorityEnemy) {
+                const d = Math.hypot(priorityEnemy.x - p.x, priorityEnemy.y - p.y);
+                if (d < 260) {
+                  // Back away slightly to keep distance
+                  const awayX = p.x + (p.x - priorityEnemy.x);
+                  const awayY = p.y + (p.y - priorityEnemy.y);
+                  steerToward(p, awayX, awayY, spd * 0.85, dt);
+                } else if (d > 335) {
+                  steerToward(p, tx, ty, spd * 0.9, dt);
+                } else {
+                  // Hold optimal standoff range and face enemy
+                  p.angle = Math.atan2(priorityEnemy.y - p.y, priorityEnemy.x - p.x);
+                }
+              } else {
+                const moveSpd = act.engageRange === 'close' ? spd * 1.0 : spd * 0.9;
+                steerToward(p, tx, ty, moveSpd, dt);
+              }
+            }
+
+            // Auto-aim turret toward priorityEnemy when in range unless explicit aimAngle was given
+            if (act.aimAngle !== null && act.aimAngle !== undefined) {
+              aimOverride = act.aimAngle;
+            } else if (priorityEnemy && Math.hypot(priorityEnemy.x - p.x, priorityEnemy.y - p.y) < fireRange) {
+              aimOverride = Math.atan2(priorityEnemy.y - p.y, priorityEnemy.x - p.x);
+            }
             p.firing = act.fire !== false;
           }
         } else {
@@ -1936,14 +2310,12 @@ function tickPhysics10Hz() {
               : (room.flags.ally.carrierId === p.id ? 320 : 2280);
             goalX = 1300 + Math.sin(Date.now() * 0.0006 + p.name.length * 1.7 + room.roomId) * 580;
           } else {
-            // CONQUEST: steer bots toward actual sectors A / B / C so real occupation occurs!
             const secIdx = p.role === 'SCOUT' ? 0 : p.role === 'OVERWATCH' ? 2 : 1;
             const targetSec = room.sectors[secIdx] || room.sectors[1];
             goalX = targetSec.x;
             goalY = targetSec.y;
           }
           steerToward(p, goalX, goalY, baseSpd * 0.72, dt);
-          // Deterministic bot firing: fire if any living enemy is within fireRange and aim cone
           let hasTargetInCone = false;
           for (const e of room.pilots) {
             if (e.team === p.team || e.respawn > 0) continue;
@@ -1965,8 +2337,13 @@ function tickPhysics10Hz() {
         p.fireCd = Math.max(0, (p.fireCd || 0) - dt);
         if (p.firing && p.fireCd <= 0) {
           p.fireCd = 0.45;
-          for (const e of room.pilots) {
-            if (e.team === p.team || e.respawn > 0) continue;
+          // Prioritize shooting priorityEnemy first if in range & cone
+          const candidates = room.pilots.filter((e) => e.team !== p.team && !(e.respawn > 0));
+          if (priorityEnemy) {
+            const idx = candidates.indexOf(priorityEnemy);
+            if (idx > 0) { candidates.splice(idx, 1); candidates.unshift(priorityEnemy); }
+          }
+          for (const e of candidates) {
             const dx = e.x - p.x;
             const dy = e.y - p.y;
             const dist = Math.hypot(dx, dy);
@@ -1983,6 +2360,21 @@ function tickPhysics10Hz() {
                   p.kills = (p.kills || 0) + 1;
                   if (e.team === 'ally') room.allyTickets = Math.max(0, room.allyTickets - KILL_TICKET_PENALTY);
                   else room.enemyTickets = Math.max(0, room.enemyTickets - KILL_TICKET_PENALTY);
+
+                  // Track kill metrics & notifications for tactical orders
+                  const killerTeam = p.team === 'ally' ? 'BLUE' : 'RED';
+                  const victimTeam = e.team === 'ally' ? 'BLUE' : 'RED';
+                  pushRoomEvent(room, 'kill', `[${killerTeam}] ${p.name} が [${victimTeam}] ${e.name}(${e.roleLabel || e.role}) を撃破`);
+                  if (p.activeOrderRec) {
+                    p.activeOrderRec.killsDuring++;
+                    if (matchedPriority && priorityEnemy && e.id === priorityEnemy.id) {
+                      p.activeOrderRec.priorityKills++;
+                      pushOrderNote(room, p, 'PRIORITY_TARGET_KILLED', `🎯 優先目標 ${e.name}(${e.roleLabel || e.role}) を撃破！`);
+                    }
+                  }
+                  if (e.activeOrderRec) e.activeOrderRec.deathsDuring++;
+                  pushOrderNote(room, e, 'ORDER_INTERRUPTED_DEATH', `💀 ${p.name} に撃破されました（4秒後にリスポーン）`);
+
                   p.xp = (p.xp || 0) + 100;
                   const needXp = (p.level || 1) * 150;
                   if (p.xp >= needXp) {
@@ -1994,6 +2386,7 @@ function tickPhysics10Hz() {
                     if (room.flags[side].carrierId === e.id) {
                       room.flags[side].state = 'DROPPED';
                       room.flags[side].carrierId = null;
+                      pushRoomEvent(room, 'flag_dropped', `${side === 'ally' ? 'BLUE' : 'RED'}旗が落下しました`);
                     }
                   }
                 }

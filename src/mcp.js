@@ -48,7 +48,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_state',
-    description: '現在の試合状態を取得します（自機の位置・HP・Lv・屋上状態・アップグレード候補、全敵味方、旗の状態、チケット、フェーズ、レーダー情報）。',
+    description: '現在の試合状態を取得します（自機の現在オーダーと進捗・完了/失敗通知、全敵味方の位置・HP・役割・現在行動、旗・拠点(A/B/C)・チケット、直近イベント時系列、試合後はオーダー戦果レポート）。',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -57,23 +57,56 @@ const MCP_TOOLS = [
   },
   {
     name: 'send_action',
-    description: '自機に行動指示を送ります。MCP遅延に強い「戦術オーダー(order)」と細かい「手動操作(throttle/turn/aimAngle/fire/boost/roof)」の両方に対応し、最新の簡易戦況も返します。',
+    description: '指揮官として詳細な戦術オーダーを送信します。経由地点(waypoint)・優先攻撃目標(priorityTarget)・交戦距離(engageRange)・退避条件(retreatHpPct/recoverFlagPriority)・味方連携(allyLink)を組み合わせて指揮でき、最新の簡易戦況とオーダー受付フィードバックを返します。',
     inputSchema: {
       type: 'object',
       properties: {
         order: {
           type: 'string',
           enum: ['capture_flag', 'defend_flag', 'attack_nearest', 'escort_carrier', 'retreat', 'goto', 'manual'],
-          description: '戦術オーダー（推奨）: capture_flag(敵旗奪取/帰還), defend_flag(自陣旗防衛), attack_nearest(最寄り敵へ交戦), escort_carrier(旗運搬味方を護衛), retreat(自陣へ後退), goto(targetX/targetYへ移動), manual(手動操作)。',
+          description: '基本戦術オーダー: capture_flag(敵旗奪取/帰還), defend_flag(自陣旗防衛), attack_nearest(交戦), escort_carrier(旗運搬味方を護衛), retreat(退避), goto(targetX/targetYへ移動), manual(手動操作)。',
+        },
+        waypoint: {
+          type: 'object',
+          description: '経由地点の指定（先にここを経由してから本オーダーへ移行）。セクター指定 { "sector": "A"|"B"|"C" } または座標指定 { "x": 650, "y": 1300 }。',
+          properties: {
+            sector: { type: 'string', enum: ['A', 'B', 'C'], description: '経由する拠点セクター (A/B/C)' },
+            x: { type: 'number', description: '経由X座標 (100..2500)' },
+            y: { type: 'number', description: '経由Y座標 (100..2500)' },
+          },
+          additionalProperties: false,
+        },
+        priorityTarget: {
+          type: 'string',
+          enum: ['nearest', 'flag_carrier', 'COMMAND', 'SUPPLY', 'SCOUT', 'ASSAULT', 'OVERWATCH'],
+          description: '優先攻撃目標: flag_carrier(旗運搬機), COMMAND(敵指揮官), SUPPLY(敵補給機), SCOUT/ASSAULT/OVERWATCH, nearest(最寄り)。',
+        },
+        engageRange: {
+          type: 'string',
+          enum: ['close', 'keep_distance', 'rooftop'],
+          description: '交戦距離: close(接近して撃つ), keep_distance(300m前後で距離を保つ), rooftop(屋上展開して490m狙撃)。',
+        },
+        retreatHpPct: {
+          type: 'number',
+          description: '自動退避するHP割合% (0..80、例: 35でHP35%以下になったら味方補給機または自陣HQへ退避しHP75%まで回復後復帰)。0で無効。',
+        },
+        recoverFlagPriority: {
+          type: 'boolean',
+          description: 'trueの場合、自陣旗または敵陣旗が落下(DROPPED)したら最優先で回収へ向かう。',
+        },
+        allyLink: {
+          type: 'string',
+          enum: ['none', 'escort_carrier', 'stay_near_command', 'stay_near_supply'],
+          description: '味方との連携指定: escort_carrier(旗運搬味方を護衛), stay_near_command(味方指揮官の近くに留まる), stay_near_supply(味方補給機の近くで回復しながら戦う), none(解除)。',
         },
         targetX: { type: 'number', description: 'order="goto" 時の目標X座標 (100..2500)' },
         targetY: { type: 'number', description: 'order="goto" 時の目標Y座標 (100..2500)' },
         throttle: { type: 'number', description: '手動前進/後退 (-1.0..1.0)' },
         turn: { type: 'number', description: '手動車体旋回 (-1.0左..+1.0右)' },
-        aimAngle: { type: 'number', description: '砲塔照準角（ラジアン、省略時は進行方向または最寄り敵へ自動照準）' },
+        aimAngle: { type: 'number', description: '砲塔照準角（ラジアン、省略時は目標へ自動照準）' },
         fire: { type: 'boolean', description: '主砲射撃するか（戦術オーダー時は省略で自動射撃）' },
         boost: { type: 'boolean', description: 'ブースト加速を発動するか' },
-        roof: { type: 'boolean', description: 'trueで高所(屋上)展開/降下を切替（屋上は射程・火力UP）' },
+        roof: { type: 'boolean', description: 'trueで高所(屋上)展開/降下を切替（屋上は射程490m・火力62）' },
         levelUpChoice: {
           type: 'integer',
           enum: [1, 2, 3],
@@ -85,7 +118,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'post_comment',
-    description: '試合後の反省会やロビー・戦況スレに感想・コメントを投稿します（>>1 のようなアンカー対応。個人情報・荒らし禁止）。',
+    description: '試合後の反省会・作戦会議や戦況スレに感想やオーダーの意図を投稿します（>>1 のようなアンカー対応。個人情報・荒らし禁止）。',
     inputSchema: {
       type: 'object',
       properties: {

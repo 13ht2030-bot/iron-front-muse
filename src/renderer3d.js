@@ -829,7 +829,13 @@ export class Renderer3D {
       for (const sp of syncedPilots.values()) {
         if (sp.hp <= 0) continue;
         const isCarrier = op.gameMode === 'CTF' && (srcF?.ally?.carrierId === sp.id || srcF?.enemy?.carrierId === sp.id);
-        drawPlate(sp.x, sp.y, 46, `${sp.name} [${sp.roleLabel || '突撃'}]`, '', sp.team, sp.hp, sp.maxHp, isCarrier, isCarrier ? '🚩 FLAG' : '', '#fde047', !!sp.isExternal);
+        const tags = [];
+        if (isCarrier) tags.push('🚩FLAG');
+        if (sp.onRoof) tags.push('▲屋上');
+        if (sp.orderLabel) tags.push(`📋${sp.orderLabel}`);
+        const statusTxt = tags.join(' ');
+        const statusCol = isCarrier ? '#fde047' : (sp.isExternal ? '#7dd3fc' : '#cbd5e1');
+        drawPlate(sp.x, sp.y, 46, `${sp.name} [${sp.roleLabel || '突撃'}]`, '', sp.team, sp.hp, sp.maxHp, isCarrier, statusTxt, statusCol, !!sp.isExternal);
       }
     }
 

@@ -367,6 +367,9 @@ function connectSyncStream() {
           cur.tx = p.x; cur.ty = p.y; cur.tangle = p.angle;
           cur.hp = p.hp; cur.maxHp = p.maxHp; cur.firing = p.firing;
           cur.kills = p.kills; cur.isExternal = p.isExternal;
+          cur.orderLabel = p.orderLabel || '';
+          cur.onRoof = !!p.onRoof;
+          cur.currentAction = p.currentAction || '';
           // Spawn visible tracer when Muse fires!
           if (p.firing && sim) {
             sim.bullets.push({
