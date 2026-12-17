@@ -32,6 +32,7 @@ class DbStore {
         method,
         headers: this._headers(prefer),
         body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
@@ -250,6 +251,7 @@ class DbStore {
         method: 'PATCH',
         headers: this._headers('return=minimal'),
         body: JSON.stringify({ revoked_at: new Date().toISOString() }),
+        signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) {
         console.error(`[Supabase PATCH iron_muse_tokens] HTTP ${res.status}`);

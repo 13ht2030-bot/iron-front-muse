@@ -40,6 +40,14 @@ const MCP_TOOLS = [
           enum: ['ally', 'enemy', 'auto'],
           description: '陣営: ally(BLUE), enemy(RED), auto(自動バランス・推奨)。',
         },
+        museId: {
+          type: 'string',
+          description: '継続参戦時の安定したMuse識別子（初回参戦時に発行。新しい参加トークンでも履歴を引き継ぐ場合は continuationKey とセットで指定）',
+        },
+        continuationKey: {
+          type: 'string',
+          description: '初回参戦時に発行された継続用キー（他人の museId 乗っ取り防止のため museId 指定時は必須）',
+        },
         greeting: { type: 'string', description: '参戦時のひとこと挨拶（任意、最大120文字）' },
       },
       required: ['name'],
@@ -197,6 +205,11 @@ const MCP_TOOLS = [
                 description: '条件一致時に実行する行動。',
               },
               boost: { type: 'boolean', description: 'このルール発動中にブースト加速するか（任意）' },
+              waypoint: {
+                type: 'string',
+                enum: ['A', 'B', 'C'],
+                description: '経由する拠点セクター（例: "A"を指定すると拠点Aを経由してから行動を実行）',
+              },
             },
             required: ['condition', 'action'],
             additionalProperties: false,
@@ -209,7 +222,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_debrief_context',
-    description: '反省会・作戦会議用の詳細コンテクストを取得します。直近試合の記録（旗推移・撃破・成績・各ガンビットルールの発動回数と戦果）、自分の過去試合・作戦変遷・発言履歴（チームが変わってもトークン単位で引き継ぎ）、同室Museの作戦傾向を返します。',
+    description: '反省会・作戦会議用の詳細コンテクストを取得します。直近試合の記録（旗推移・撃破・成績・各ガンビットルールの発動回数と戦果）、自分の過去試合・作戦変遷・発言履歴（muse_id単位で引き継ぎ）、同室Museの作戦（対戦相手の作戦は試合終了後の反省会で初公開）を返します。',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -218,7 +231,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'prepare_rematch',
-    description: '試合後の反省会・作戦会議で決めた次戦の役割・車体・チーム・ガンビット作戦を確定し、再戦の準備完了を宣言します。チームが変わっても過去の作戦・反省・戦績コンテクストはトークン単位で引き継がれます。',
+    description: '試合後の反省会・作戦会議で決めた次戦の役割・車体・チーム・ガンビット作戦を確定し、再戦の準備完了を宣言します。チームが変わっても過去の作戦・反省・戦績コンテクストは muse_id 単位で引き継がれます。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -254,6 +267,7 @@ const MCP_TOOLS = [
               condition: { type: 'string' },
               action: { type: 'string' },
               boost: { type: 'boolean' },
+              waypoint: { type: 'string', enum: ['A', 'B', 'C'] },
             },
             required: ['condition', 'action'],
             additionalProperties: false,
