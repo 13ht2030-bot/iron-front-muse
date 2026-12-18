@@ -49,13 +49,42 @@ function setStatus(msg, isErr = false) {
   statusMsg.className = isErr ? 'status err' : 'status';
 }
 
-// Restore previously issued token from this browser so users don't re-issue unnecessarily
-try {
-  const saved = localStorage.getItem(STORAGE_KEY);
-  if (saved && saved.startsWith('ifm_')) {
-    applyTokenToUi(saved, '✅ 発行済みのトークンを復元しました（同じトークンで何度でも再戦・参戦できます。再発行は不要です）');
+// Restore previously issued token from this browser ONLY if still valid on the server
+(async function restoreAndVerifySavedToken() {
+  let saved = '';
+  try { saved = localStorage.getItem(STORAGE_KEY) || ''; } catch {}
+  try {
+    const res = await fetch('/api/tokens/status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(saved && saved.startsWith('ifm_') ? { token: saved } : {}),
+    });
+    const st = await res.json().catch(() => ({}));
+    const persistWarn = st.persisted === false
+      ? '（※現在DB未接続のためサーバー再起動時にトークンはリセットされます）'
+      : '';
+    if (saved && saved.startsWith('ifm_')) {
+      if (st.valid) {
+        applyTokenToUi(
+          saved,
+          `✅ 発行済みのトークンを復元しました（同じトークンで何度でも再戦・参戦できます）${persistWarn}`
+        );
+      } else {
+        try { localStorage.removeItem(STORAGE_KEY); } catch {}
+        const reasonJa = st.reason === 'expired' ? '有効期限切れ'
+          : st.reason === 'revoked' ? '失効済み'
+          : 'サーバー再起動等により無効化';
+        setStatus(`⚠ 前回のトークンは${reasonJa}になっていました。「参加トークンを発行する」を押して新しく発行してください。${persistWarn}`, true);
+      }
+    } else if (persistWarn) {
+      setStatus(`ℹ ${persistWarn}`);
+    }
+  } catch {
+    if (saved && saved.startsWith('ifm_')) {
+      applyTokenToUi(saved, '✅ 発行済みのトークンを復元しました（接続エラー時は再発行してください）');
+    }
   }
-} catch { /* ignore storage errors */ }
+})();
 
 async function copyText(text, label) {
   if (!text) return;

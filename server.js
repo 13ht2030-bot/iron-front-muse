@@ -2952,6 +2952,29 @@ async function handleRequest(req, res) {
     return sendJsonNoStore(res, 200, { ok: true, message: 'トークンを失効しました。このトークンでの参戦・操作はできなくなります。' });
   }
 
+  if (p === '/api/tokens/status' && req.method === 'POST') {
+    if (!isSameOriginBrowserRequest(req)) {
+      return sendJsonNoStore(res, 403, { error: 'Cross-origin token check is not allowed.' });
+    }
+    if (!checkRateLimit(ip, 'token_status', 30, 60000)) {
+      return sendJsonNoStore(res, 429, { error: 'Rate limit exceeded' });
+    }
+    let body = {};
+    try { body = await readBody(req); } catch { return sendJsonNoStore(res, 413, { error: 'Payload too large' }); }
+    const raw = String(body?.token || '').trim();
+    if (!raw) {
+      return sendJsonNoStore(res, 200, { ok: true, valid: false, reason: 'missing', persisted: db.enabled });
+    }
+    const fakeReq = { headers: { authorization: `Bearer ${raw}` } };
+    const authRes = await authenticateMuseToken(fakeReq);
+    return sendJsonNoStore(res, 200, {
+      ok: true,
+      valid: authRes.ok,
+      reason: authRes.ok ? 'valid' : authRes.reason,
+      persisted: db.enabled,
+    });
+  }
+
   // === Remote MCP Endpoint (/mcp — Streamable HTTP / JSON-RPC 2.0 / Bearer Token required) ===
   if (p === '/mcp') {
     // H1: Authenticate valid tokens FIRST so an attacker spoofing someone's IP cannot lock out valid Muses!
